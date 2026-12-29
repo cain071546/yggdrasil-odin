@@ -14,6 +14,23 @@ json_parse :: proc(data: string) -> (json.Value, bool) {
 	return v, true
 }
 
+// Deep-copies a parsed JSON value into fresh allocations (marshal + parse),
+// so the source parse tree can be destroyed afterwards.
+clone_json_value :: proc(v: json.Value) -> json.Value {
+	s := json_value_to_string(v)
+	out, ok := json_parse(s)
+	delete(s)
+	if !ok {
+		return json.Value(json.Object{})
+	}
+	return out
+}
+
+// Destroys a parsed JSON tree (pairs with json_parse's default allocator).
+json_free :: proc(v: json.Value) {
+	json.destroy_value(v)
+}
+
 // Marshals a value to a JSON string. Uses enum member names for enums (matching serde string enums).
 json_marshal_string :: proc(v: any) -> string {
 	data, err := json.marshal(v, json.Marshal_Options{use_enum_names = true})

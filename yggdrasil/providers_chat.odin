@@ -292,7 +292,9 @@ provider_is_healthy :: proc(p: ^Llm_Provider) -> bool {
 		url = strings.concatenate({p.api_base, "/v1beta/models?key=", p.api_key})
 	}
 	res := http_request("GET", url, headers, "", timeout)
-	return res.ok && res.status >= 200 && res.status < 300
+	okv := res.ok && res.status >= 200 && res.status < 300
+	http_response_free(&res)
+	return okv
 }
 
 // Fetches the model list from the provider, falling back to known static lists.
@@ -304,17 +306,19 @@ provider_get_available_models :: proc(p: ^Llm_Provider) -> []string {
 		models := make([dynamic]string)
 		if res.ok && res.status >= 200 && res.status < 300 {
 			if data, ok := json_parse(res.body); ok {
+				defer json_free(data)
 				if arr_val, ok_a := json_get(data, "models"); ok_a {
 					if arr, ok_arr := json_value_as_array(arr_val); ok_arr {
 						for item in arr {
 							if name, ok_n := json_get_string(item, "name"); ok_n {
-								append(&models, name)
+								append(&models, strings.clone(name))
 							}
 						}
 					}
 				}
 			}
 		}
+		http_response_free(&res)
 		if len(models) == 0 {
 			append(&models, p.model)
 		}
@@ -329,17 +333,19 @@ provider_get_available_models :: proc(p: ^Llm_Provider) -> []string {
 		models := make([dynamic]string)
 		if res.ok && res.status >= 200 && res.status < 300 {
 			if data, ok := json_parse(res.body); ok {
+				defer json_free(data)
 				if arr_val, ok_a := json_get(data, "data"); ok_a {
 					if arr, ok_arr := json_value_as_array(arr_val); ok_arr {
 						for item in arr {
 							if id, ok_i := json_get_string(item, "id"); ok_i && len(id) > 0 {
-								append(&models, id)
+								append(&models, strings.clone(id))
 							}
 						}
 					}
 				}
 			}
 		}
+		http_response_free(&res)
 		if len(models) > 0 {
 			return models[:]
 		}
@@ -350,17 +356,19 @@ provider_get_available_models :: proc(p: ^Llm_Provider) -> []string {
 		models := make([dynamic]string)
 		if res.ok && res.status >= 200 && res.status < 300 {
 			if data, ok := json_parse(res.body); ok {
+				defer json_free(data)
 				if arr_val, ok_a := json_get(data, "models"); ok_a {
 					if arr, ok_arr := json_value_as_array(arr_val); ok_arr {
 						for item in arr {
 							if name, ok_n := json_get_string(item, "name"); ok_n {
-								append(&models, strings.trim_prefix(name, "models/"))
+								append(&models, strings.clone(strings.trim_prefix(name, "models/")))
 							}
 						}
 					}
 				}
 			}
 		}
+		http_response_free(&res)
 		if len(models) > 0 {
 			return models[:]
 		}
@@ -460,7 +468,7 @@ chat_openai_compatible :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools
 			jw_begin_array(&w)
 			jw_begin_object(&w)
 			jw_key(&w, "type"); jw_string_value(&w, "text")
-			jw_key(&w, "text"); jw_string_value(&w, redact_secrets(m.content))
+			jw_key(&w, "text"); { rs := redact_secrets(m.content); jw_string_value(&w, rs); delete(rs) }
 			jw_end_object(&w)
 			for img in images {
 				jw_begin_object(&w)
@@ -472,7 +480,7 @@ chat_openai_compatible :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools
 			}
 			jw_end_array(&w)
 		} else {
-			jw_string_value(&w, redact_secrets(m.content))
+			{ rs := redact_secrets(m.content); jw_string_value(&w, rs); delete(rs) }
 		}
 		if tcs, ok := m.tool_calls.?; ok && len(tcs) > 0 {
 			jw_key(&w, "tool_calls"); jw_begin_array(&w)
@@ -482,7 +490,7 @@ chat_openai_compatible :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools
 				jw_key(&w, "type"); jw_string_value(&w, "function")
 				jw_key(&w, "function"); jw_begin_object(&w)
 				jw_key(&w, "name"); jw_string_value(&w, tc.function.name)
-				jw_key(&w, "arguments"); jw_string_value(&w, tool_call_arguments_json_string(tc.function.arguments))
+				jw_key(&w, "arguments"); { aj := tool_call_arguments_json_string(tc.function.arguments); jw_string_value(&w, aj); delete(aj) }
 				jw_end_object(&w)
 				jw_end_object(&w)
 			}
@@ -509,7 +517,7 @@ chat_openai_compatible :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools
 			jw_key(&w, "name"); jw_string_value(&w, t.name)
 			jw_key(&w, "description"); jw_string_value(&w, t.description)
 			sch := tools_json_schema(t.parameters)
-			jw_key(&w, "parameters"); jw_raw(&w, sch)
+			jw_key(&w, "parameters"); jw_raw(&w, sch); delete(sch)
 			jw_end_object(&w)
 			jw_end_object(&w)
 		}
@@ -552,15 +560,22 @@ chat_openai_compatible :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools
 	headers := openai_headers(p, true)
 	res := http_request("POST", url, headers, body, timeout_ms)
 	if len(res.error) > 0 {
-		return resp, provider_err(.transport, fmt.aprintf("OpenAI-compatible request failed: %s", res.error))
+		emsg := fmt.aprintf("OpenAI-compatible request failed: %s", res.error)
+		http_response_free(&res)
+		return resp, provider_err(.transport, emsg)
 	}
 	if res.status < 200 || res.status >= 300 {
-		return resp, format_openai_api_error(p, res.status, res.body)
+		perr := format_openai_api_error(p, res.status, res.body)
+		http_response_free(&res)
+		return resp, perr
 	}
 	data, ok := json_parse(res.body)
+	http_response_free(&res) // parser copied what it needs; body bytes are dead now
 	if !ok {
 		return resp, provider_err(.malformed_response, "OpenAI-compatible JSON parse error")
 	}
+	// Retained strings are cloned below so the parse tree can be destroyed.
+	defer json_free(data)
 	duration_ms := f64(now_ms() - started)
 
 	choice: json.Value
@@ -571,10 +586,10 @@ chat_openai_compatible :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools
 	}
 	if message, has_msg := json_get(choice, "message"); has_msg {
 		if s, ok_s := json_get_string(message, "content"); ok_s {
-			resp.content = s
+			resp.content = strings.clone(s)
 		}
 		if s, ok_s := json_get_string(message, "reasoning_content"); ok_s && len(s) > 0 {
-			resp.reasoning_content = s
+			resp.reasoning_content = strings.clone(s)
 		}
 		if tcs_val, has_tc := json_get(message, "tool_calls"); has_tc {
 			if arr, ok_a := json_value_as_array(tcs_val); ok_a && len(arr) > 0 {
@@ -586,17 +601,19 @@ chat_openai_compatible :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools
 					if av, has_a := json_get(func_val, "arguments"); has_a {
 						#partial switch x in av {
 						case json.Object:
-							args = json_object_to_map(x)
+							if cloned, is_obj := clone_json_value(av).(json.Object); is_obj {
+								args = json_object_to_map(cloned)
+							}
 						case json.String:
 							args = parse_arguments_string(string(x))
 						}
 					}
 					call := Provider_Tool_Call{
 						call_type = "function",
-						function  = Provider_Tool_Call_Function{name = name, arguments = tool_args_from_map(args)},
+						function  = Provider_Tool_Call_Function{name = strings.clone(name), arguments = tool_args_from_map(args)},
 					}
 					if id, ok_i := json_get_string(tc, "id"); ok_i {
-						call.id = id
+						call.id = strings.clone(id)
 					}
 					append(&calls, call)
 				}
@@ -605,7 +622,7 @@ chat_openai_compatible :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools
 		}
 	}
 	if sr, ok_sr := json_get_string(choice, "finish_reason"); ok_sr && len(sr) > 0 {
-		resp.stop_reason = sr
+		resp.stop_reason = strings.clone(sr)
 	}
 
 	usage := Provider_Usage{duration_ms = duration_ms}
@@ -656,7 +673,7 @@ chat_ollama :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 	for m in messages {
 		jw_begin_object(&w)
 		jw_key(&w, "role"); jw_string_value(&w, message_role_as_str(m.role))
-		jw_key(&w, "content"); jw_string_value(&w, redact_secrets(m.content))
+		jw_key(&w, "content"); { rs := redact_secrets(m.content); jw_string_value(&w, rs); delete(rs) }
 		if images, ok := m.images.?; ok && len(images) > 0 {
 			jw_key(&w, "images"); jw_begin_array(&w)
 			for img in images {
@@ -694,7 +711,7 @@ chat_ollama :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 			jw_key(&w, "function"); jw_begin_object(&w)
 			jw_key(&w, "name"); jw_string_value(&w, t.name)
 			jw_key(&w, "description"); jw_string_value(&w, t.description)
-			jw_key(&w, "parameters"); jw_raw(&w, tools_json_schema(t.parameters))
+			jw_key(&w, "parameters"); { sch := tools_json_schema(t.parameters); jw_raw(&w, sch); delete(sch) }
 			jw_end_object(&w)
 			jw_end_object(&w)
 		}
@@ -728,26 +745,36 @@ chat_ollama :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 	url := strings.concatenate({p.host, "/api/chat"})
 	res := http_request("POST", url, nil, body, timeout_ms)
 	if len(res.error) > 0 {
-		return resp, provider_err(.transport, fmt.aprintf("Ollama request failed: %s", res.error))
+		emsg := fmt.aprintf("Ollama request failed: %s", res.error)
+		http_response_free(&res)
+		return resp, provider_err(.transport, emsg)
 	}
 	if res.status < 200 || res.status >= 300 {
-		return resp, provider_err(.request, fmt.aprintf("Ollama API error (%d): %s", res.status, res.body))
+		emsg := fmt.aprintf("Ollama API error (%d): %s", res.status, res.body)
+		http_response_free(&res)
+		return resp, provider_err(.request, emsg)
 	}
 	data, ok := json_parse(res.body)
+	http_response_free(&res)
 	if !ok {
 		return resp, provider_err(.malformed_response, "Ollama JSON parse error")
 	}
+	defer json_free(data)
 	duration_ms := f64(now_ms() - started)
 
 	if msg, has_msg := json_get(data, "message"); has_msg {
 		if s, ok_s := json_get_string(msg, "content"); ok_s {
-			resp.content = s
+			resp.content = strings.clone(s)
 		}
 		if s, ok_s := json_get_string(msg, "thinking"); ok_s && len(s) > 0 {
-			resp.reasoning_content = s
+			resp.reasoning_content = strings.clone(s)
 		}
 		calls := make([dynamic]Provider_Tool_Call)
-		for ec in extract_ollama_tool_calls(msg) {
+		for &ec in extract_ollama_tool_calls(msg) {
+			ec.function.name = strings.clone(ec.function.name)
+			if eid, eok := ec.id.?; eok {
+				ec.id = strings.clone(eid)
+			}
 			append(&calls, ec)
 		}
 		if len(calls) == 0 && len(resp.content) > 0 {
@@ -769,7 +796,7 @@ chat_ollama :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 	}
 
 	if sr, ok_sr := json_get_string(data, "done_reason"); ok_sr && len(sr) > 0 {
-		resp.stop_reason = sr
+		resp.stop_reason = strings.clone(sr)
 	} else {
 		resp.stop_reason = "stop"
 	}
@@ -888,10 +915,10 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 				append(&system_parts, redact_secrets(m.content))
 			}
 		case .user:
-			anth_push_block(&amsgs, "user", json_text_block(redact_secrets(m.content)))
+			{ rs := redact_secrets(m.content); anth_push_block(&amsgs, "user", json_text_block(rs)); delete(rs) }
 		case .assistant:
 			if len(m.content) > 0 {
-				anth_push_block(&amsgs, "assistant", json_text_block(redact_secrets(m.content)))
+				rs := redact_secrets(m.content); anth_push_block(&amsgs, "assistant", json_text_block(rs)); delete(rs)
 			}
 			if tcs, ok := m.tool_calls.?; ok {
 				ts := now_ms()
@@ -909,12 +936,14 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 					jw_key(&w, "input")
 					args_json := tool_call_arguments_json_string(tc.function.arguments)
 					parsed, pok := json_parse(args_json)
+					delete(args_json)
 					if pok {
 						if _, is_obj := parsed.(json.Object); is_obj {
-							jw_raw(&w, json_value_to_string(parsed))
+							{ ms := json_value_to_string(parsed); jw_raw(&w, ms); delete(ms) }
 						} else {
 							jw_raw(&w, "{}")
 						}
+						json_free(parsed)
 					} else {
 						jw_raw(&w, "{}")
 					}
@@ -938,7 +967,7 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 			jw_begin_object(&w)
 			jw_key(&w, "type"); jw_string_value(&w, "tool_result")
 			jw_key(&w, "tool_use_id"); jw_string_value(&w, m.tool_call_id.? or_else "unknown")
-			jw_key(&w, "content"); jw_string_value(&w, redact_secrets(m.content))
+			jw_key(&w, "content"); { rs := redact_secrets(m.content); jw_string_value(&w, rs); delete(rs) }
 			jw_end_object(&w)
 			block := strings.clone(jw_string(&w))
 			jw_destroy(&w)
@@ -978,7 +1007,7 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 		jw_key(&w, "system"); jw_begin_array(&w)
 		jw_begin_object(&w)
 		jw_key(&w, "type"); jw_string_value(&w, "text")
-		jw_key(&w, "text"); jw_string_value(&w, joined)
+		jw_key(&w, "text"); jw_string_value(&w, joined); delete(joined)
 		jw_key(&w, "cache_control"); jw_begin_object(&w)
 		jw_key(&w, "type"); jw_string_value(&w, "ephemeral")
 		jw_end_object(&w)
@@ -1004,7 +1033,7 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 			jw_key(&w, "type"); jw_string_value(&w, "object")
 			jw_key(&w, "properties")
 			if props := t.parameters.properties; len(props) > 0 {
-				jw_raw(&w, json_marshal_string(props))
+				{ ms := json_marshal_string(props); jw_raw(&w, ms); delete(ms) }
 			} else {
 				jw_begin_object(&w); jw_end_object(&w)
 			}
@@ -1074,6 +1103,14 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 	}
 	jw_end_object(&w)
 	body := jw_string(&w)
+	// Retained per-request strings are dead now that the body is built.
+	for sp in system_parts { delete(sp) }
+	delete(system_parts)
+	for am in amsgs {
+		for b in am.blocks { delete(b) }
+		delete(am.blocks)
+	}
+	delete(amsgs)
 
 	url := strings.concatenate({p.api_base, "/v1/messages"})
 	headers := provider_header_set(p, true)
@@ -1083,15 +1120,21 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 	}
 	res := http_request("POST", url, headers, body, timeout_ms)
 	if len(res.error) > 0 {
-		return resp, provider_err(.transport, fmt.aprintf("Anthropic request failed: %s", res.error))
+		emsg := fmt.aprintf("Anthropic request failed: %s", res.error)
+		http_response_free(&res)
+		return resp, provider_err(.transport, emsg)
 	}
 	if res.status < 200 || res.status >= 300 {
-		return resp, provider_err(.request, fmt.aprintf("Anthropic API error (%d): %s", res.status, res.body))
+		emsg := fmt.aprintf("Anthropic API error (%d): %s", res.status, res.body)
+		http_response_free(&res)
+		return resp, provider_err(.request, emsg)
 	}
 	data, ok := json_parse(res.body)
+	http_response_free(&res)
 	if !ok {
 		return resp, provider_err(.malformed_response, "Anthropic JSON parse error")
 	}
+	defer json_free(data)
 	duration_ms := f64(now_ms() - started)
 
 	content_b := strings.builder_make()
@@ -1114,16 +1157,16 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 					name, _ := json_get_string(block, "name")
 					args := make(map[string]json.Value)
 					if input, has_i := json_get(block, "input"); has_i {
-						if obj, is_obj := input.(json.Object); is_obj {
-							args = json_object_to_map(obj)
+						if cloned, is_obj := clone_json_value(input).(json.Object); is_obj {
+							args = json_object_to_map(cloned)
 						}
 					}
 					call := Provider_Tool_Call{
 						call_type = "tool_use",
-						function  = Provider_Tool_Call_Function{name = name, arguments = tool_args_from_map(args)},
+						function  = Provider_Tool_Call_Function{name = strings.clone(name), arguments = tool_args_from_map(args)},
 					}
 					if id, ok_i := json_get_string(block, "id"); ok_i {
-						call.id = id
+						call.id = strings.clone(id)
 					}
 					append(&calls, call)
 				}
@@ -1138,7 +1181,7 @@ chat_anthropic :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool
 		resp.tool_calls = calls[:]
 	}
 	if sr, ok_sr := json_get_string(data, "stop_reason"); ok_sr {
-		resp.stop_reason = sr
+		resp.stop_reason = strings.clone(sr)
 	}
 
 	usage := Provider_Usage{duration_ms = duration_ms}
@@ -1192,7 +1235,7 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 			w: Json_Writer
 			jw_init(&w)
 			jw_begin_object(&w)
-			jw_key(&w, "text"); jw_string_value(&w, redact_secrets(m.content))
+			jw_key(&w, "text"); { rs := redact_secrets(m.content); jw_string_value(&w, rs); delete(rs) }
 			jw_end_object(&w)
 			part := strings.clone(jw_string(&w))
 			jw_destroy(&w)
@@ -1202,7 +1245,7 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 				w: Json_Writer
 				jw_init(&w)
 				jw_begin_object(&w)
-				jw_key(&w, "text"); jw_string_value(&w, redact_secrets(m.content))
+				jw_key(&w, "text"); { rs := redact_secrets(m.content); jw_string_value(&w, rs); delete(rs) }
 				jw_end_object(&w)
 				part := strings.clone(jw_string(&w))
 				jw_destroy(&w)
@@ -1216,7 +1259,7 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 					jw_key(&w, "functionCall"); jw_begin_object(&w)
 					jw_key(&w, "name"); jw_string_value(&w, tc.function.name)
 					jw_key(&w, "args")
-					jw_raw(&w, json_value_to_string(arguments_to_object_value(tc.function.arguments)))
+					{ ms := json_value_to_string(arguments_to_object_value(tc.function.arguments)); jw_raw(&w, ms); delete(ms) }
 					jw_end_object(&w)
 					jw_key(&w, "thoughtSignature"); jw_string_value(&w, "skip_thought_signature_validator")
 					jw_end_object(&w)
@@ -1240,17 +1283,19 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 				if _, is_obj := parsed.(json.Object); is_obj {
 					response_json = json_value_to_string(parsed)
 				} else {
-					response_json = strings.concatenate({`{"result":`, json_value_to_string(parsed), `}`})
+					{ ms := json_value_to_string(parsed); response_json = strings.concatenate({`{"result":`, ms, `}`}); delete(ms) }
 				}
+				json_free(parsed)
 			} else {
 				response_json = strings.concatenate({`{"result":`, json_quote(clean_content), `}`})
 			}
+			delete(clean_content)
 			w: Json_Writer
 			jw_init(&w)
 			jw_begin_object(&w)
 			jw_key(&w, "functionResponse"); jw_begin_object(&w)
 			jw_key(&w, "name"); jw_string_value(&w, m.name.? or_else "tool")
-			jw_key(&w, "response"); jw_raw(&w, response_json)
+			jw_key(&w, "response"); jw_raw(&w, response_json); delete(response_json)
 			jw_end_object(&w)
 			jw_end_object(&w)
 			part := strings.clone(jw_string(&w))
@@ -1315,7 +1360,7 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 		jw_key(&w, "systemInstruction"); jw_begin_object(&w)
 		jw_key(&w, "parts"); jw_begin_array(&w)
 		jw_begin_object(&w)
-		jw_key(&w, "text"); jw_string_value(&w, strings.join(system_parts[:], "\n\n"))
+		jw_key(&w, "text"); { joined := strings.join(system_parts[:], "\n\n"); jw_string_value(&w, joined); delete(joined) }
 		jw_end_object(&w)
 		jw_end_array(&w)
 		jw_end_object(&w)
@@ -1332,7 +1377,7 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 			jw_key(&w, "type"); jw_string_value(&w, "OBJECT")
 			jw_key(&w, "properties")
 			if len(t.parameters.properties) > 0 {
-				jw_raw(&w, json_marshal_string(t.parameters.properties))
+				{ ms := json_marshal_string(t.parameters.properties); jw_raw(&w, ms); delete(ms) }
 			} else {
 				jw_begin_object(&w); jw_end_object(&w)
 			}
@@ -1368,6 +1413,13 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 	}
 	jw_end_object(&w)
 	body := jw_string(&w)
+	for sp in system_parts { delete(sp) }
+	delete(system_parts)
+	for gm in gmsgs {
+		for part in gm.parts { delete(part) }
+		delete(gm.parts)
+	}
+	delete(gmsgs)
 
 	url := fmt.aprintf("%s/v1beta/models/%s:generateContent?key=%s", p.api_base, p.model, p.api_key)
 	timeout_ms := 120_000
@@ -1376,15 +1428,21 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 	}
 	res := http_request("POST", url, nil, body, timeout_ms)
 	if len(res.error) > 0 {
-		return resp, provider_err(.transport, fmt.aprintf("Gemini request failed: %s", res.error))
+		emsg := fmt.aprintf("Gemini request failed: %s", res.error)
+		http_response_free(&res)
+		return resp, provider_err(.transport, emsg)
 	}
 	if res.status < 200 || res.status >= 300 {
-		return resp, provider_err(.request, fmt.aprintf("Gemini API error (%d): %s", res.status, res.body))
+		emsg := fmt.aprintf("Gemini API error (%d): %s", res.status, res.body)
+		http_response_free(&res)
+		return resp, provider_err(.request, emsg)
 	}
 	data, ok := json_parse(res.body)
+	http_response_free(&res)
 	if !ok {
 		return resp, provider_err(.malformed_response, "Gemini JSON parse error")
 	}
+	defer json_free(data)
 	duration_ms := f64(now_ms() - started)
 
 	content_b := strings.builder_make()
@@ -1414,16 +1472,16 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 							name, _ := json_get_string(fc, "name")
 							args := make(map[string]json.Value)
 							if av, has_a := json_get(fc, "args"); has_a {
-								if obj, is_obj := av.(json.Object); is_obj {
-									args = json_object_to_map(obj)
+								if cloned, is_obj := clone_json_value(av).(json.Object); is_obj {
+									args = json_object_to_map(cloned)
 								}
 							}
 							call := Provider_Tool_Call{
 								call_type = "function",
-								function  = Provider_Tool_Call_Function{name = name, arguments = tool_args_from_map(args)},
+								function  = Provider_Tool_Call_Function{name = strings.clone(name), arguments = tool_args_from_map(args)},
 							}
 							if sig, ok_s := json_get_string(part, "thoughtSignature"); ok_s {
-								call.thought_signature = sig
+								call.thought_signature = strings.clone(sig)
 							}
 							append(&calls, call)
 						}
@@ -1432,7 +1490,7 @@ chat_gemini :: proc(p: ^Llm_Provider, messages: []Chat_Message, tools: []Tool_De
 			}
 		}
 		if fr, ok_fr := json_get_string(candidate, "finishReason"); ok_fr && len(fr) > 0 {
-			resp.stop_reason = fr
+			resp.stop_reason = strings.clone(fr)
 		}
 	}
 	resp.content = strings.to_string(content_b)

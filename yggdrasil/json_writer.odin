@@ -84,7 +84,31 @@ jw_raw :: proc(w: ^Json_Writer, raw: string) {
 
 jw_string_value :: proc(w: ^Json_Writer, s: string) {
 	jw_before_value(w)
-	strings.write_string(&w.b, json_quote(s))
+	// Inline quoting straight into the writer buffer: json_quote() would
+	// allocate a temp string per value (leaked at every call site).
+	strings.write_byte(&w.b, '"')
+	for i in 0..<len(s) {
+		c := s[i]
+		switch c {
+		case '"': strings.write_string(&w.b, "\\\"")
+		case '\\': strings.write_string(&w.b, "\\\\")
+		case '\n': strings.write_string(&w.b, "\\n")
+		case '\r': strings.write_string(&w.b, "\\r")
+		case '\t': strings.write_string(&w.b, "\\t")
+		case 0x08: strings.write_string(&w.b, "\\b")
+		case 0x0c: strings.write_string(&w.b, "\\f")
+		case:
+			if c < 0x20 {
+				hex := "0123456789abcdef"
+				strings.write_string(&w.b, "\\u00")
+				strings.write_byte(&w.b, hex[c >> 4])
+				strings.write_byte(&w.b, hex[c & 0x0f])
+			} else {
+				strings.write_byte(&w.b, c)
+			}
+		}
+	}
+	strings.write_byte(&w.b, '"')
 }
 
 jw_int :: proc(w: ^Json_Writer, v: i64) {

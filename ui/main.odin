@@ -19,6 +19,11 @@ HEADER_H :: 52
 STATUS_H :: 28
 
 main :: proc() {
+	mtrack: yggdrasil.Mem_Track
+	tracking_on := yggdrasil.memtrack_init(&mtrack)
+	defer yggdrasil.memtrack_report(&mtrack, "ui") // no-op when disabled; must be proc-level (defer is block-scoped)
+	// Top-level assignment (not in a block) so it sticks for the whole proc.
+	context.allocator = tracking_on ? yggdrasil.memtrack_allocator(&mtrack) : context.allocator
 	args := parse_ui_args(os.args[1:])
 	if args.help {
 		print_ui_usage()

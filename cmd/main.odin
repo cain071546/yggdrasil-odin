@@ -790,6 +790,11 @@ cli_env_lookup :: proc(name: string) -> (string, bool) {
 // ---------- Entry point ----------
 
 main :: proc() {
+	mtrack: yggdrasil.Mem_Track
+	tracking_on := yggdrasil.memtrack_init(&mtrack)
+	defer yggdrasil.memtrack_report(&mtrack, "cli") // no-op when disabled; must be proc-level (defer is block-scoped)
+	// Top-level assignment (not in a block) so it sticks for the whole proc.
+	context.allocator = tracking_on ? yggdrasil.memtrack_allocator(&mtrack) : context.allocator
 	parsed := parse_cli(os.args[1:])
 	opts := parsed.opts
 	if len(parsed.error) > 0 {

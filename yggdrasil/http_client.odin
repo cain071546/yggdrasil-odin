@@ -13,9 +13,33 @@ import "core:time"
 Http_Response :: struct {
 	ok:      bool,
 	status:  int,
-	body:    string,
+	body:    string, // slice of raw_owned (or the decoded owned string when chunked)
 	error:   string,
 	headers: map[string]string, // lower-cased header names (nil on transport error)
+	raw_owned: string, // allocation owning body; release with http_response_free
+}
+
+// Frees the response buffers (body allocation, headers, error string).
+// Call after the body has been parsed/copied — json.parse copies strings,
+// so bodies are dead once parsed. Safe to call on zero responses.
+http_response_free :: proc(res: ^Http_Response) {
+	if len(res.raw_owned) > 0 {
+		delete(res.raw_owned)
+		res.raw_owned = ""
+	}
+	if res.headers != nil {
+		for k, v in res.headers {
+			delete(k)
+			delete(v)
+		}
+		delete(res.headers)
+		res.headers = nil
+	}
+	if len(res.error) > 0 {
+		delete(res.error)
+		res.error = ""
+	}
+	res.body = ""
 }
 
 parse_http_url :: proc(url: string) -> (scheme, host: string, port: int, path: string, ok: bool) {
@@ -113,7 +137,8 @@ decode_chunked :: proc(s: string) -> string {
 }
 
 @(private = "file")
-http_parse_response :: proc(raw: string) -> (status: int, body: string, headers: map[string]string, ok: bool) {
+http_parse_response :: proc(raw: string) -> (status: int, body: string, headers: map[string]string, owned: string, ok: bool) {
+	owned = raw // caller frees via Http_Response.raw_owned (or on failure)
 	header_end := strings.index(raw, "\r\n\r\n")
 	sep_len := 4
 	if header_end < 0 {
@@ -121,7 +146,7 @@ http_parse_response :: proc(raw: string) -> (status: int, body: string, headers:
 		sep_len = 2
 	}
 	if header_end < 0 {
-		return 0, "", nil, false
+		return 0, "", nil, owned, false
 	}
 	head := raw[:header_end]
 	rest := raw[header_end + sep_len:]
@@ -130,7 +155,7 @@ http_parse_response :: proc(raw: string) -> (status: int, body: string, headers:
 	status_line := line_end >= 0 ? head[:line_end] : head
 	sp := strings.index_byte(status_line, ' ')
 	if sp < 0 {
-		return 0, "", nil, false
+		return 0, "", nil, owned, false
 	}
 	rest_status := strings.trim_left_space(status_line[sp + 1:])
 	code_end := 0
@@ -139,7 +164,7 @@ http_parse_response :: proc(raw: string) -> (status: int, body: string, headers:
 	}
 	code, sok := strconv.parse_int(rest_status[:code_end])
 	if !sok {
-		return 0, "", nil, false
+		return 0, "", nil, owned, false
 	}
 	status = code
 
@@ -154,15 +179,18 @@ http_parse_response :: proc(raw: string) -> (status: int, body: string, headers:
 		key := strings.to_lower(strings.trim_space(line[:ci]), context.temp_allocator)
 		val := strings.trim_space(line[ci + 1:])
 		if len(key) > 0 {
-			headers[key] = strings.clone(val)
+			headers[strings.clone(key)] = strings.clone(val)
 		}
 	}
 
 	head_lower := strings.to_lower(head, context.temp_allocator)
 	if strings.contains(head_lower, "transfer-encoding: chunked") || strings.contains(head_lower, "transfer-encoding:chunked") {
-		rest = decode_chunked(rest)
+		decoded := decode_chunked(rest)
+		delete(raw)
+		owned = decoded
+		rest = decoded
 	}
-	return status, rest, headers, true
+	return status, rest, headers, owned, true
 }
 
 // Performs a blocking HTTP request and returns the response status and body.
@@ -299,15 +327,22 @@ http_request :: proc(method, url: string, headers: [][2]string = nil, body: stri
 		}
 	}
 
+	delete(request)
 	if len(err_msg) > 0 {
+		delete(response)
 		return Http_Response{error = err_msg}
 	}
 	if len(response) == 0 {
+		delete(response)
 		return Http_Response{error = "empty response from server"}
 	}
-	status, resp_body, resp_headers, pok := http_parse_response(string(response[:]))
+	raw_str := string(response[:]) // shares response backing; owned by the parse result now
+	status, resp_body, resp_headers, owned, pok := http_parse_response(raw_str)
 	if !pok {
+		if len(owned) > 0 {
+			delete(owned)
+		}
 		return Http_Response{error = "malformed HTTP response"}
 	}
-	return Http_Response{ok = true, status = status, body = resp_body, headers = resp_headers}
+	return Http_Response{ok = true, status = status, body = resp_body, headers = resp_headers, raw_owned = owned}
 }

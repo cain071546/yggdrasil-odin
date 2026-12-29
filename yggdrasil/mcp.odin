@@ -450,7 +450,9 @@ mcp_rpc_remote :: proc(cl: ^Mcp_Client, body: string) -> (string, string) {
 	}
 	res := http_request("POST", cl.cfg.url, headers[:], body, timeout)
 	if len(res.error) > 0 {
-		return "", res.error
+		err_clone := strings.clone(res.error)
+		http_response_free(&res)
+		return "", err_clone
 	}
 	if res.headers != nil {
 		if sid, sok := res.headers["mcp-session-id"]; sok && len(sid) > 0 && sid != cl.session_id {
@@ -459,9 +461,13 @@ mcp_rpc_remote :: proc(cl: ^Mcp_Client, body: string) -> (string, string) {
 	}
 	payload := mcp_unwrap_http_body(res.body)
 	if len(payload) == 0 {
-		return "", fmt.aprintf("empty response (HTTP %d)", res.status)
+		status := res.status
+		http_response_free(&res)
+		return "", fmt.aprintf("empty response (HTTP %d)", status)
 	}
-	return payload, ""
+	cloned := strings.clone(payload)
+	http_response_free(&res)
+	return cloned, ""
 }
 
 // Sends one JSON-RPC request and returns the parsed response message.
@@ -471,16 +477,20 @@ mcp_rpc :: proc(cl: ^Mcp_Client, method: string, params: json.Value) -> (json.Va
 	req := mcp_rpc_request_json(id, method, params)
 	if cl.cfg.remote {
 		payload, herr := mcp_rpc_remote(cl, req)
+		delete(req)
 		if len(herr) > 0 {
 			return {}, herr
 		}
 		val, ok := json_parse(payload)
+		delete(payload) // parser copied the strings it keeps
 		if !ok {
 			return {}, "invalid JSON-RPC response"
 		}
 		return mcp_rpc_check(val, id)
 	}
-	if !mcp_write_local(cl, req) {
+	wrote := mcp_write_local(cl, req)
+	delete(req)
+	if !wrote {
 		return {}, "failed to write to MCP server stdin"
 	}
 	for {
@@ -495,7 +505,7 @@ mcp_rpc :: proc(cl: ^Mcp_Client, method: string, params: json.Value) -> (json.Va
 		if rid, rok := json_get_i64(val, "id"); rok && rid == id {
 			return mcp_rpc_check(val, id)
 		}
-		// notification or out-of-order response: skip (v1: no server-initiated requests)
+		json_free(val) // notification or out-of-order response: skip (v1: no server-initiated requests)
 	}
 }
 

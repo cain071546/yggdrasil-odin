@@ -70,15 +70,21 @@ hf_search :: proc(query: string, limit_in: int) -> ([]Hf_Repo, string) {
 	url := fmt.aprintf("https://huggingface.co/api/models?search=%s&filter=gguf&sort=downloads&direction=-1&limit=%d", hf_url_encode(query), limit)
 	res := http_request("GET", url, nil, "", 30_000)
 	if len(res.error) > 0 {
-		return nil, res.error
+		err_clone := strings.clone(res.error)
+		http_response_free(&res)
+		return nil, err_clone
 	}
 	if res.status != 200 {
-		return nil, fmt.aprintf("HuggingFace search failed (HTTP %d)", res.status)
+		msg := fmt.aprintf("HuggingFace search failed (HTTP %d)", res.status)
+		http_response_free(&res)
+		return nil, msg
 	}
 	val, ok := json_parse(res.body)
+	http_response_free(&res)
 	if !ok {
 		return nil, "HuggingFace search: invalid JSON response"
 	}
+	defer json_free(val)
 	out := make([dynamic]Hf_Repo)
 	arr, aok := json_value_as_array(val)
 	if !aok {
@@ -89,9 +95,9 @@ hf_search :: proc(query: string, limit_in: int) -> ([]Hf_Repo, string) {
 		if len(id) == 0 {
 			continue
 		}
-		repo := Hf_Repo{id = id}
+		repo := Hf_Repo{id = strings.clone(id)}
 		if author, aok2 := id_author(id); aok2 {
-			repo.author = author
+			repo.author = strings.clone(author)
 		}
 		if dv, dok := json_get_i64(item, "downloads"); dok {
 			repo.downloads = dv
@@ -100,10 +106,10 @@ hf_search :: proc(query: string, limit_in: int) -> ([]Hf_Repo, string) {
 			repo.likes = lv
 		}
 		if pt, pok := json_get_string(item, "pipeline_tag"); pok {
-			repo.pipeline_tag = pt
+			repo.pipeline_tag = strings.clone(pt)
 		}
 		if lm, lok := json_get_string(item, "lastModified"); lok {
-			repo.last_modified = lm
+			repo.last_modified = strings.clone(lm)
 		}
 		append(&out, repo)
 	}
@@ -121,15 +127,21 @@ hf_list_files :: proc(repo_id: string) -> ([]Hf_File, string) {
 	url := fmt.aprintf("https://huggingface.co/api/models/%s?blobs=true", repo_id)
 	res := http_request("GET", url, nil, "", 30_000)
 	if len(res.error) > 0 {
-		return nil, res.error
+		err_clone := strings.clone(res.error)
+		http_response_free(&res)
+		return nil, err_clone
 	}
 	if res.status != 200 {
-		return nil, fmt.aprintf("HuggingFace repo lookup failed (HTTP %d): %s", res.status, repo_id)
+		msg := fmt.aprintf("HuggingFace repo lookup failed (HTTP %d): %s", res.status, repo_id)
+		http_response_free(&res)
+		return nil, msg
 	}
 	val, ok := json_parse(res.body)
+	http_response_free(&res)
 	if !ok {
 		return nil, "HuggingFace repo lookup: invalid JSON response"
 	}
+	defer json_free(val)
 	out := make([dynamic]Hf_File)
 	sib_v, sok := json_get(val, "siblings")
 	if !sok {
@@ -144,13 +156,13 @@ hf_list_files :: proc(repo_id: string) -> ([]Hf_File, string) {
 		if len(name) == 0 || !strings.has_suffix(strings.to_lower(name, context.temp_allocator), ".gguf") {
 			continue
 		}
-		f := Hf_File{name = name}
+		f := Hf_File{name = strings.clone(name)}
 		if sv, svok := json_get_i64(item, "size"); svok {
 			f.size = sv
 		}
 		if lv, lok := json_get(item, "lfs"); lok {
 			if oid, ook := json_get_string(lv, "oid"); ook {
-				f.sha256 = oid
+				f.sha256 = strings.clone(oid)
 			}
 			if f.size == 0 {
 				if lsz, lok2 := json_get_i64(lv, "size"); lok2 {
@@ -441,6 +453,7 @@ gguf_info_for_file :: proc(path: string) -> (Gguf_Info, i64) {
 	}
 	defer os.close(f)
 	buf := make([]u8, int(min(size, 1_048_576)))
+	defer delete(buf)
 	n_read := 0
 	for n_read < len(buf) {
 		n, rerr := os.read(f, buf[n_read:])
@@ -449,7 +462,15 @@ gguf_info_for_file :: proc(path: string) -> (Gguf_Info, i64) {
 		}
 		n_read += n
 	}
-	return gguf_parse_header(buf[:n_read]), size
+	info = gguf_parse_header(buf[:n_read])
+	// arch/name slice into buf; clone them so the buffer can be freed.
+	if len(info.arch) > 0 {
+		info.arch = strings.clone(info.arch)
+	}
+	if len(info.name) > 0 {
+		info.name = strings.clone(info.name)
+	}
+	return info, size
 }
 
 // ---------- split shards & sidecars (mmproj / engram PLE) ----------
@@ -1126,19 +1147,24 @@ llama_bench_model :: proc(cfg_in: Llama_Config) -> Bench_Result {
 	body := strings.clone(jw_string(&w))
 	url := fmt.aprintf("http://%s:%d/completion", rt.host, rt.port)
 	resp := http_request("POST", url, nil, body, 300_000)
+	delete(body)
 	if len(resp.error) > 0 {
-		res.error = resp.error
+		res.error = strings.clone(resp.error)
+		http_response_free(&resp)
 		return res
 	}
 	if resp.status < 200 || resp.status >= 300 {
 		res.error = fmt.aprintf("benchmark request failed (HTTP %d)", resp.status)
+		http_response_free(&resp)
 		return res
 	}
 	val, ok := json_parse(resp.body)
+	http_response_free(&resp)
 	if !ok {
 		res.error = "benchmark: invalid response JSON"
 		return res
 	}
+	defer json_free(val)
 	timings, tok := json_get(val, "timings")
 	if !tok {
 		res.error = "benchmark: response had no timings (server too old?)"

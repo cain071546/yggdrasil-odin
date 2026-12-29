@@ -376,12 +376,15 @@ llama_swap_model_names :: proc(api_base: string) -> []string {
 	url := strings.concatenate({strings.trim_right(api_base, "/"), "/models"})
 	res := http_request("GET", url, nil, "", 3000)
 	if !res.ok || res.status != 200 {
+		http_response_free(&res)
 		return out[:]
 	}
 	val, ok := json_parse(res.body)
+	http_response_free(&res)
 	if !ok {
 		return out[:]
 	}
+	defer json_free(val)
 	data, dok := json_get(val, "data")
 	if !dok {
 		return out[:]
@@ -392,7 +395,7 @@ llama_swap_model_names :: proc(api_base: string) -> []string {
 	}
 	for item in arr {
 		if id, iok := json_get_string(item, "id"); iok && len(id) > 0 {
-			append(&out, id)
+			append(&out, strings.clone(id))
 		}
 	}
 	return out[:]
