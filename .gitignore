@@ -1,0 +1,18 @@
+# Bundled llama.cpp / llama-swap runtime (upstream binaries, ~108 MB).
+# Download llama-server (llama.cpp Vulkan build) and llama-swap into this
+# folder to run local models; see README.md.
+llama/
+
+# Build products (run build.bat, or: odin build cmd / odin build ui)
+*.exe
+*.dll
+*.pdb
+
+# Models and local state (never commit weights or sessions)
+*.gguf
+.yggdrasil/
+
+# Scratch / logs
+build-errors*.txt
+*.log
+*.tmp
