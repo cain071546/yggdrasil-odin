@@ -3,6 +3,8 @@
 Odin coding agent — CLI + native raylib desktop UI — with
 [Locode](https://github.com/octavia-23/locode) as its ancestor and inspiration.
 
+![Yggdrasil desktop UI](docs/screenshot.png)
+
 ## Origins: Locode lineage
 
 Yggdrasil began from Locode's Rust workspace (v0.6.0): the same core
