@@ -1,9 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Akshat Yadav (Locode contributors — original Rust
-implementation and the modules ported from it)
-
-Copyright (c) 2026 cain071546 (Yggdrasil Odin port and additions)
+Copyright (c) 2026 Akshat Yadav and cain071546 contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
