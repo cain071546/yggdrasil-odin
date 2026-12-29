@@ -1,7 +1,18 @@
-# Yggdrasil
+<h1 align="center">Yggdrasil</h1>
 
-Odin coding agent — CLI + native raylib desktop UI — with
-[Locode](https://github.com/octavia-23/locode) as its ancestor and inspiration.
+<p align="center">
+  <b>Odin coding agent — CLI + native raylib desktop UI</b><br>
+  with <a href="https://github.com/octavia-23/locode">Locode</a> as its ancestor and inspiration
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/cain071546/yggdrasil-odin"></a>
+  <a href="https://github.com/cain071546/yggdrasil-odin/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/cain071546/yggdrasil-odin"></a>
+  <img alt="Last commit" src="https://img.shields.io/github/last-commit/cain071546/yggdrasil-odin">
+  <a href="https://github.com/cain071546/yggdrasil-odin/releases"><img alt="Release downloads" src="https://img.shields.io/github/downloads/cain071546/yggdrasil-odin/total"></a>
+  <img alt="Platform: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-0078D6">
+  <img alt="Language: Odin" src="https://img.shields.io/badge/language-Odin-5a4fcf">
+</p>
 
 ![Yggdrasil desktop UI](docs/screenshot.png)
 
