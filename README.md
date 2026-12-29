@@ -263,3 +263,18 @@ origin); the Odin core, raylib UI, llama-swap integration, and the analog
 subsystems above are Yggdrasil's own work. The `llama/` runtime binaries
 (llama.cpp, llama-swap) are upstream releases and are not distributed in
 this repo (release zips bundle them for convenience).
+
+### Bundled third-party binaries (release zips only)
+
+| Component | Version bundled | License |
+| --- | --- | --- |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` + ggml DLLs | b13598 (Vulkan) | MIT — © The ggml authors |
+| [llama-swap](https://github.com/mostlygeek/llama-swap) proxy | v286 | MIT — © 2024 Benson Wong |
+| LLVM OpenMP runtime (`libomp.dll`, shipped with the llama.cpp Vulkan build) | — | Apache-2.0 with LLVM Exceptions |
+
+All three are permissive licenses that allow redistribution, including in
+binary form. Their full license texts ship inside `llama/` in release zips
+(`LICENSE-llama.cpp`, `LICENSE-llama-swap.md`, `LICENSE-LLVM-OpenMP`), and
+source-tree copies are kept in `third_party/` so a re-pack can never drop
+them. Yggdrasil is not affiliated with or endorsed by these projects;
+`llama.cpp` and `llama-swap` are used purely as local inference engines.
