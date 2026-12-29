@@ -1,13 +1,30 @@
-# Yggdrasil (Odin port)
+# Yggdrasil
 
-Odin coding agent inspired by [Locode](https://github.com/octavia-23/locode)
-(Rust core + Tauri/React desktop, v0.6.0) — reimplemented as a single Odin
-core library with a CLI and a native raylib desktop UI. This is **not** a 1:1
-port: Locode's desktop-store and custom inference engines and React
-frontend were dropped or replaced, and several subsystems (journal,
-autotune, verification, RepoMap…) exist as deliberately simplified
-Yggdrasil-native analogs (see below); llama-swap multi-model management
-plus open HuggingFace model search were added instead.
+Odin coding agent — CLI + native raylib desktop UI — with
+[Locode](https://github.com/octavia-23/locode) as its ancestor and inspiration.
+
+## Origins: Locode lineage
+
+Yggdrasil began from Locode's Rust workspace (v0.6.0): the same core
+architecture — agent loop, context engine, tools, providers, permission
+engine, secret redactor, MCP client, pinned llama.cpp runtime management —
+and the same version lineage (this repo's Odin port carried 0.6.0 forward
+before cutting 1.0.0). It was then **reimplemented in Odin**, not ported
+mechanically:
+
+| Locode (Rust ancestor) | Yggdrasil (this repo) |
+| --- | --- |
+| `crates/locode-core` (Rust agent/tools/providers/runtime) | `yggdrasil/` Odin core library (`package yggdrasil`) — modules merged and simplified; several files cite their Rust origin in header comments |
+| `crates/locode-cli` | `cmd/` Odin CLI (`yggdrasil.exe`) |
+| `desktop/` Tauri shell + React/TypeScript/CodeMirror frontend | `ui/` native raylib UI (`ui.exe`) — no WebView, no Node, no external assets |
+| Curated 8-model GGUF catalog, single managed `llama-server` (+ CUDA/Strata engine options) | Open HuggingFace search for any GGUF repo, managed `llama-server` **and** llama-swap multi-model hot-swap proxy |
+| `desktop_store` (workspace/journal/metrics subsystems), full autotune, event-replay journal | Distributed into the UI modules + core; journal/autotune/RepoMap/verification exist as deliberately simplified analogs (see below) |
+
+OpenCode is the second influence: MCP config discovery is OpenCode-compatible
+(`~/.config/opencode/opencode.json`) and the built-in tool catalog mirrors
+OpenCode's, layered on top of the Locode-derived core. See
+[Differences from Locode](#differences-from-locode-the-rust-ancestor) for what
+was dropped, replaced, or simplified.
 
 ## Layout
 
@@ -67,6 +84,7 @@ CLI flags: `-V/--version`, `-p/--provider`, `-m/--model`, `-c/--ctx`,
 Slash commands: `/key` (`/apikey`, `/auth`), `/provider`, `/model`,
 `/auto` (`/yes`), `/verify`, `/undo`, `/diff`, `/commit`, `/stats`,
 `/context` (`/ctx`), `/profile`, `/hardware`, `/mcp`, `/tools`, `/memory`,
+`/journal`, `/diagnostics`, `/repomap`, `/engine`, `/autotune`,
 `/clear`, `/help`, `/exit` (`/quit`).
 
 ## Tooling
@@ -111,7 +129,8 @@ sink once the HTTP request completes.
 
 ### MCP servers & tool parity
 
-MCP servers from your OpenCode config are loaded automatically
+Locode's core already carried an MCP client; Yggdrasil kept that architecture
+and made discovery OpenCode-compatible: MCP servers from your OpenCode config are loaded automatically
 (`~/.config/opencode/opencode.json` `mcp.servers`, plus `~/.yggdrasil/mcp.json`;
 project configs need `YGGDRASIL_TRUST_PROJECT_MCP=1`). Stdio (`local`) and
 streamable-HTTP (`remote`, incl. `{env:VAR}` substitution) servers are
@@ -210,24 +229,37 @@ Yggdrasil-native analogs of Locode subsystems (simplified, no extra deps):
   shell (cmd / powershell / pwsh / git-bash / wsl, cycled from the tab
   strip) in capture mode — no PTY.
 
-## Simplifications vs. the Rust original
+## Differences from Locode (the Rust ancestor)
 
-- Non-streaming provider responses.
-- Manual scanners instead of regex-driven tool parsing / secret redaction.
-- TF-IDF `semantic_search` instead of neural vector embeddings.
-- Simplified agent loop: guard analogs above are deliberately lightweight
-  (no full journal/event-replay, repair coordinator, or assertion guard;
-  `--resume` is accepted with a notice).
-- `/undo` uses in-memory file snapshots instead of git checkpoints.
-- No custom inference-engine settings (CUDA/Strata), live hardware
-  monitor, or desktop store; MCP client and llama-server/llama-swap lifecycle
-  are managed, and model downloads with hardware-aware fit/quant selection
-  are included (open HuggingFace search instead of a curated catalog).
-  MCP remote transport handles streamable-HTTP sessions (`Mcp-Session-Id`).
+This is a reimplementation, not a 1:1 port. Deliberate divergences:
+
+- **No Tauri/React/CodeMirror:** the desktop is hand-drawn raylib (custom
+  editor with indent folding instead of CodeMirror; capture-mode terminal
+  tabs instead of a PTY/multi-shell subsystem).
+- **Non-streaming provider responses:** Locode streams reasoning/tool events;
+  Yggdrasil delivers each provider response in full.
+- **Manual scanners** instead of regex-driven tool parsing / secret
+  redaction, and keyword/TF-IDF `semantic_search` instead of Locode's
+  vector index + neural embeddings.
+- **Simplified agent loop:** the guard analogs above are deliberately
+  lightweight (no full journal/event-replay, stagnation/recovery/repair
+  coordinators, or assertion guard; `--resume` is accepted with a notice).
+- **`/undo`** uses in-memory file snapshots instead of git checkpoints.
+- **Inference:** no custom-engine settings (CUDA/Strata), autotune-lite
+  instead of Locode's full autotune/calibration, no live hardware monitor;
+  llama-swap multi-model hot-swapping and open HuggingFace search replace
+  the curated catalog + single-server management. MCP remote transport
+  handles streamable-HTTP sessions (`Mcp-Session-Id`).
+- **No automated test suite** (Locode ships hundreds of Rust tests); this
+  repo is verified by builds and end-to-end mock runs.
 
 ## Attribution & license
 
-Inspired by and partially ported from [Locode](https://github.com/octavia-23/locode)
-by Akshat Yadav, used under the MIT License — see `LICENSE`. The bundled
-`llama/` runtime binaries (llama.cpp, llama-swap) are upstream releases and
-are not distributed in this repo.
+[Locode](https://github.com/octavia-23/locode) by Akshat Yadav is Yggdrasil's
+ancestor: the original Rust implementation this project grew from, used under
+the MIT License — see `LICENSE`. Several core modules here are ports or
+simplifications of Locode core modules (individual file headers cite their
+origin); the Odin core, raylib UI, llama-swap integration, and the analog
+subsystems above are Yggdrasil's own work. The `llama/` runtime binaries
+(llama.cpp, llama-swap) are upstream releases and are not distributed in
+this repo (release zips bundle them for convenience).
