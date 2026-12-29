@@ -922,14 +922,6 @@ tool_search_code :: proc(ctx: ^Tool_Context, args: map[string]json.Value) -> (st
 }
 
 @(private = "file")
-Semantic_Hit :: struct {
-	path:  string,
-	score: int,
-	line:  int,
-	text:  string,
-}
-
-@(private = "file")
 tokenize_terms :: proc(query: string) -> []string {
 	lower := strings.to_lower(query, context.allocator)
 	terms := make([dynamic]string)
@@ -949,59 +941,6 @@ tokenize_terms :: proc(query: string) -> []string {
 		}
 	}
 	return terms[:]
-}
-
-@(private = "file")
-semantic_walk :: proc(dir, rel, prefix: string, terms: []string, hits: ^[dynamic]Semantic_Hit) {
-	f, err := os.open(dir, {.Read})
-	if err != nil {
-		return
-	}
-	entries, derr := os.read_directory(f, 0, context.allocator)
-	os.close(f)
-	if derr != nil {
-		return
-	}
-	for e in entries {
-		if len(hits^) >= 400 {
-			return
-		}
-		if e.type == .Directory {
-			skip := false
-			for s in skip_dir_names {
-				if e.name == s {
-					skip = true
-					break
-				}
-			}
-			if !skip {
-				child_rel := len(rel) == 0 ? e.name : strings.concatenate({rel, "/", e.name})
-				semantic_walk(strings.concatenate({dir, "/", e.name}), child_rel, prefix, terms, hits)
-			}
-		} else if e.type == .Regular {
-			display := len(rel) == 0 ? e.name : strings.concatenate({rel, "/", e.name}, context.temp_allocator)
-			if len(prefix) > 0 && !strings.has_prefix(display, prefix) {
-				continue
-			}
-			data, ferr := os.read_entire_file(strings.concatenate({dir, "/", e.name}), context.allocator)
-			if ferr != nil || len(data) == 0 || len(data) > 400_000 || is_probably_binary(data) {
-				continue
-			}
-			lines := rust_lines(string(data))
-			for line, li in lines {
-				lower := strings.to_lower(line, context.temp_allocator)
-				score := 0
-				for t in terms {
-					if strings.contains(lower, t) {
-						score += 1
-					}
-				}
-				if score > 0 {
-					append(hits, Semantic_Hit{path = strings.clone(display), score = score, line = li + 1, text = strings.trim_space(line)})
-				}
-			}
-		}
-	}
 }
 
 tool_semantic_search :: proc(ctx: ^Tool_Context, args: map[string]json.Value) -> (string, bool) {

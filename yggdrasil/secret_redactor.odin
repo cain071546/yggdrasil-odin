@@ -153,35 +153,40 @@ is_word_boundary :: proc(s: string, i: int) -> bool {
 @(private = "file")
 redact_private_keys :: proc(text: string) -> string {
 	begin_marker := "-----BEGIN "
+	end_marker := "-----END "
 	out := strings.builder_make()
 	pos := 0
-	for {
+	for pos < len(text) {
 		idx := strings.index(text[pos:], begin_marker)
 		if idx < 0 {
 			break
 		}
 		start := pos + idx
-		line_end := strings.index(text[start:], "-----")
-		if line_end < 0 {
+		after_begin := start + len(begin_marker)
+		// Closing dashes of the BEGIN header line (search *after* the
+		// marker — the opening dashes themselves match at offset 0).
+		close_rel := strings.index(text[after_begin:], "-----")
+		if close_rel < 0 {
 			break
 		}
-		line_end += start + 5
-		header := text[start:line_end]
+		header_end := after_begin + close_rel + 5
+		header := text[start:header_end]
 		if !strings.contains(header, "PRIVATE KEY") {
-			strings.write_string(&out, text[pos:start + len(begin_marker)])
-			pos = start + len(begin_marker)
+			strings.write_string(&out, text[pos:after_begin])
+			pos = after_begin
 			continue
 		}
-		end_marker := strings.index(text[line_end:], "-----END ")
-		if end_marker < 0 {
+		end_rel := strings.index(text[header_end:], end_marker)
+		if end_rel < 0 {
 			break
 		}
-		end_start := line_end + end_marker
-		end_close_rel := strings.index(text[end_start:], "-----")
+		end_start := header_end + end_rel
+		after_end := end_start + len(end_marker)
+		end_close_rel := strings.index(text[after_end:], "-----")
 		if end_close_rel < 0 {
 			break
 		}
-		end_pos := end_start + end_close_rel + 5
+		end_pos := after_end + end_close_rel + 5
 		strings.write_string(&out, text[pos:start])
 		strings.write_string(&out, REDACTED_SECRET)
 		pos = end_pos
@@ -193,20 +198,21 @@ redact_private_keys :: proc(text: string) -> string {
 	return strings.to_string(out)
 }
 
-// Redacts common secret patterns from free-form text.
+// Redacts common secret patterns from free-form text. PEM private-key
+// blocks are stripped first (redact_private_keys), then the pattern scanner.
 redact_secrets :: proc(text: string) -> string {
 	if len(text) == 0 {
 		return text
 	}
+	return redact_secrets_inner(redact_private_keys(text))
+}
+
+@(private = "file")
+redact_secrets_inner :: proc(text: string) -> string {
 	out := strings.builder_make()
 	i := 0
 	n := len(text)
 	for i < n {
-		// Private key blocks.
-		if strings.has_prefix(text[i:], "-----BEGIN ") {
-			line_end := strings.index(text[i:], "-----")
-			_ = line_end
-		}
 		// Bearer token.
 		if (text[i] == 'B' || text[i] == 'b') && i + 6 < n && is_word_boundary(text, i) &&
 		   strings.equal_fold(text[i:i + 6], "bearer") && (text[i + 6] == ' ' || text[i + 6] == '\t') {

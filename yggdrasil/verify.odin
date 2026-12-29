@@ -7,7 +7,6 @@ package yggdrasil
 
 import "core:fmt"
 import "core:os"
-import "core:path/filepath"
 import "core:strings"
 
 @(private = "file")
@@ -134,11 +133,4 @@ verify_summary_for_prompt :: proc(res: Verify_Result) -> string {
 	}
 	status := res.passed ? "PASSED" : "FAILED"
 	return fmt.aprintf("Auto-verification ($ %s): %s (exit %d)\n%s", res.command, status, res.exit_code, res.output)
-}
-
-// Referenced to keep filepath import used on all platforms.
-@(private = "file")
-verify_path_exists :: proc(workspace: string, rel: string) -> bool {
-	p, err := filepath.join([]string{workspace, rel})
-	return err == nil && os.exists(p)
 }
