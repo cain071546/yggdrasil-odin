@@ -38,6 +38,9 @@ Ui_Args :: struct {
 	yes:           bool,
 	help:          bool,
 	version:       bool,
+	architect:     string,
+	small_model:   string,
+	no_auto_verify: bool,
 	prompt:        string,
 }
 
@@ -110,6 +113,12 @@ parse_ui_args :: proc(args: []string) -> Ui_Args {
 			out.engram = take(args, &i, inline, has_inline)
 		case "--no-mmproj":
 			out.no_mmproj = true
+		case "--architect":
+			out.architect = take(args, &i, inline, has_inline)
+		case "--small-model":
+			out.small_model = take(args, &i, inline, has_inline)
+		case "--no-auto-verify":
+			out.no_auto_verify = true
 		case:
 			if !strings.has_prefix(a, "-") {
 				append(&prompt_parts, a)
@@ -143,6 +152,9 @@ print_ui_usage :: proc() {
 	fmt.println("      --mmproj <PATH>        Vision projector GGUF (auto-detected sibling by default)")
 	fmt.println("      --engram <PATH>        Engram/PLE table GGUF (auto-detected sibling or engram/ by default)")
 	fmt.println("      --no-mmproj            Disable vision projector auto-attach")
+	fmt.println("      --architect <MODEL>    Escalation model used when the agent stagnates")
+	fmt.println("      --small-model <MODEL>  Cheap model for explorer subagents")
+	fmt.println("      --no-auto-verify       Disable automatic test/build verification after edits")
 	fmt.println("  -V, --version          Print version")
 }
 
@@ -603,6 +615,12 @@ setup_app :: proc(app: ^App, args: Ui_Args) {
 	}
 	ctx.model = model
 	ctx.mode = mode
+	if len(args.architect) > 0 {
+		ctx.architect_model = args.architect
+	}
+	if len(args.small_model) > 0 {
+		ctx.small_model = args.small_model
+	}
 	app.model = model
 
 	// Ask-first by default (locode/opencode behaviour); -y opts in.
@@ -621,6 +639,7 @@ setup_app :: proc(app: ^App, args: Ui_Args) {
 	app.edit_from_idx = -1
 	app.term_cwd = workspace
 	app.term_stick = true
+	app.term_shell = "cmd"
 	if n, nok := app.ctx.num_ctx.?; nok && n > 0 {
 		app.ctx_window = n
 	} else {
@@ -647,6 +666,9 @@ setup_app :: proc(app: ^App, args: Ui_Args) {
 		question_ctx            = app,
 		mcp                     = app.mcp,
 		command_timeout_ms      = 120_000,
+		architect_model         = args.architect,
+		small_model             = args.small_model,
+		auto_verify             = !args.no_auto_verify,
 	}
 	yggdrasil.checkpoint_manager_init(&app.checkpoints, 32)
 
@@ -845,8 +867,17 @@ ui_delegate_cb :: proc(raw: rawptr, role, prompt: string, max_steps: int) -> (st
 	strings.write_string(&sys_b, "\nWorkspace root: ")
 	strings.write_string(&sys_b, app.workspace)
 
+	child_ctx.auto_verify = false
+	// Small-model routing: cheap subagents run on the small model when set;
+	// architect subagents prefer the architect model.
+	child_provider := app.provider
+	if role == "explorer" && len(child_ctx.small_model) > 0 {
+		yggdrasil.provider_set_model(&child_provider, child_ctx.small_model)
+	} else if role == "architect" && len(child_ctx.architect_model) > 0 {
+		yggdrasil.provider_set_model(&child_provider, child_ctx.architect_model)
+	}
 	child_loop: yggdrasil.Agent_Loop
-	yggdrasil.agent_loop_init(&child_loop, &app.provider, &child_ctx, eng, strings.to_string(sys_b))
+	yggdrasil.agent_loop_init(&child_loop, &child_provider, &child_ctx, eng, strings.to_string(sys_b))
 	if max_steps > 0 {
 		child_loop.max_steps = max_steps
 	}
@@ -1359,7 +1390,15 @@ handle_file_changed :: proc(app: ^App, path: string) {
 
 // ---------- slash commands (UI subset of cmd/commands.odin) ----------
 
-UI_SLASH_HELP :: "Available slash commands:\n  /new                 Start a new chat\n  /help                Show this help\n  /auto [on|off]       Toggle auto-approve\n  /model [name]        Show or switch model (llama-swap: hot-swap)\n  /models              List models served by the current endpoint\n  /provider [name]     Show or switch provider\n  /key [key]           Show or set API key\n  /context [size]      Show or set context (8k..262k)\n  /regen               Regenerate the last reply\n  /export              Export transcript to a markdown file in the workspace\n  /undo                Roll back last turn's file changes\n  /diff [path]         Show git diff (opens Changes panel)\n  /verify [cmd]        Run a verification command\n  /stats               Session token/tool stats\n  /tools               List registered tools\n  /memory              Project memory files\n  /hardware            Platform info\n  /mcp                 List MCP servers and their tools\n  /clear               Clear conversation\n  /exit                Quit\n\nShortcuts: Ctrl+Shift+P palette · Ctrl+N new chat · Ctrl+B sidebar · Ctrl+` terminal · Ctrl+=/- UI scale · Enter send (Shift+Enter newline) · @file /command mentions · click a user message to edit & resend"
+UI_SLASH_HELP :: "Available slash commands:\n  /new                 Start a new chat\n  /help                Show this help\n  /auto [on|off]       Toggle auto-approve\n  /model [name]        Show or switch model (llama-swap: hot-swap)\n  /models              List models served by the current endpoint\n  /provider [name]     Show or switch provider\n  /key [key]           Show or set API key\n  /context [size]      Show or set context (8k..262k)\n  /regen               Regenerate the last reply\n  /export              Export transcript to a markdown file in the workspace\n  /undo                Roll back last turn's file changes\n  /diff [path]         Show git diff (opens Changes panel)\n  /verify [cmd]        Run a verification command\n  /stats               Session token/tool stats\n  /tools               List registered tools\n  /memory              Project memory files\n  /hardware            Platform info\n  /mcp                 List MCP servers and their tools\n  /journal             Replay the append-only run journal\n  /diagnostics         Write a redacted diagnostics bundle (JSON+MD)\n  /repomap [focus]     Show the workspace symbol map\n  /engine              Assess available local inference engines\n  /autotune <path>     Rank llama.cpp configs for a GGUF model\n  /clear               Clear conversation\n  /exit                Quit\n\nShortcuts: Ctrl+Shift+P palette · Ctrl+N new chat · Ctrl+B sidebar · Ctrl+` terminal · Ctrl+=/- UI scale · Enter send (Shift+Enter newline) · @file /command mentions · click a user message to edit & resend"
+
+session_stats_text :: proc(app: ^App) -> string {
+	elapsed := yggdrasil.now_ms() - app.started_ms
+	cost := yggdrasil.fmt_cost_usd(yggdrasil.estimate_cost_usd(app.provider_name, app.model, app.loop.total_prompt_tokens, app.loop.total_completion_tokens))
+	return fmt.aprintf("Session stats:\n  turns: %d\n  model calls: %d\n  tool calls: %d (ok: %d, failed: %d)\n  prompt tokens: %d\n  completion tokens: %d\n  total tokens: %d\n  estimated cost: %s\n  duration: %d ms",
+		app.turns, app.loop.total_model_calls, app.loop.total_tool_calls, app.tool_ok, app.tool_failed,
+		app.loop.total_prompt_tokens, app.loop.total_completion_tokens, app.loop.total_tokens, cost, elapsed)
+}
 
 // Returns true if input was a slash command (handled).
 handle_slash :: proc(app: ^App, input: string) -> bool {
@@ -1601,10 +1640,40 @@ handle_slash :: proc(app: ^App, input: string) -> bool {
 	case "/verify":
 		append_notice(app, handle_verify(app, rest))
 	case "/stats":
-		elapsed := yggdrasil.now_ms() - app.started_ms
-		append_notice(app, fmt.aprintf("Session stats:\n  turns: %d\n  model calls: %d\n  tool calls: %d (ok: %d, failed: %d)\n  prompt tokens: %d\n  completion tokens: %d\n  total tokens: %d\n  duration: %d ms",
-			app.turns, app.loop.total_model_calls, app.loop.total_tool_calls, app.tool_ok, app.tool_failed,
-			app.loop.total_prompt_tokens, app.loop.total_completion_tokens, app.loop.total_tokens, elapsed))
+		append_notice(app, session_stats_text(app))
+	case "/journal":
+		append_notice(app, yggdrasil.journal_replay_summary(app.workspace))
+	case "/diagnostics":
+		jp, mp, derr := yggdrasil.write_diagnostics_bundle(yggdrasil.Diagnostics_Input{
+			workspace = app.workspace, provider_name = app.provider_name, model = app.model,
+			stats_text = session_stats_text(app),
+		})
+		if len(derr) > 0 {
+			append_notice(app, fmt.aprintf("x Diagnostics failed: %s", derr), is_error = true)
+		} else {
+			append_notice(app, fmt.aprintf("Diagnostics written:\n  %s\n  %s", jp, mp))
+		}
+	case "/repomap":
+		rm := yggdrasil.build_repo_map(app.workspace, rest)
+		append_notice(app, len(rm) > 0 ? rm : "RepoMap: workspace has too few symbol-bearing source files to map.")
+	case "/engine":
+		e := yggdrasil.select_inference_engine(app.workspace)
+		append_notice(app, fmt.aprintf("Best available local engine: %s — %s (available: %v)", e.name, e.detail, e.available))
+	case "/autotune":
+		if len(rest) == 0 {
+			append_notice(app, "Usage: /autotune <model.gguf> (fit-based ranking; CLI --autotune-bench measures)", is_error = true)
+		} else {
+			hw := yggdrasil.detect_hardware()
+			b := strings.builder_make()
+			fmt.sbprintf(&b, "Autotune candidates for %s:\n", rest)
+			for c, i in yggdrasil.autotune_candidates(rest, hw) {
+				fmt.sbprintf(&b, "  %d. %s\n", i + 1, yggdrasil.autotune_describe(c))
+			}
+			if prev := yggdrasil.autotune_load_best(rest, hw); len(prev) > 0 {
+				fmt.sbprintf(&b, "Saved best: %s\n", prev)
+			}
+			append_notice(app, strings.to_string(b))
+		}
 	case "/tools":
 		b := strings.builder_make()
 		strings.write_string(&b, "Registered tools:\n")
@@ -1685,9 +1754,30 @@ parse_context_option :: proc(raw: string) -> (u32, bool) {
 // ---------- shell / git helpers ----------
 
 run_shell_capture :: proc(workspace, command: string) -> (output: string, exit_code: int, ok: bool) {
+	return run_shell_capture_shelled(workspace, command, "cmd")
+}
+
+// Runs a command line through the named shell (capture mode, no PTY):
+// cmd | powershell | pwsh | git-bash | wsl. Unknown names fall back to cmd.
+run_shell_capture_shelled :: proc(workspace, command: string, shell_name: string) -> (output: string, exit_code: int, ok: bool) {
 	cmd := make([dynamic]string)
 	when ODIN_OS == .Windows {
-		append(&cmd, "cmd.exe", "/C", command)
+		switch shell_name {
+		case "powershell":
+			append(&cmd, "powershell", "-NoProfile", "-Command", command)
+		case "pwsh":
+			append(&cmd, "pwsh", "-NoProfile", "-Command", command)
+		case "git-bash":
+			if os.exists(`C:\Program Files\Git\bin\bash.exe`) {
+				append(&cmd, `C:\Program Files\Git\bin\bash.exe`, "-lc", command)
+			} else {
+				append(&cmd, "bash", "-lc", command)
+			}
+		case "wsl":
+			append(&cmd, "wsl.exe", "bash", "-lc", command)
+		case:
+			append(&cmd, "cmd.exe", "/C", command)
+		}
 	} else {
 		append(&cmd, "/bin/sh", "-c", command)
 	}

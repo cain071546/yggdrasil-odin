@@ -33,6 +33,10 @@ Tool_Context :: struct {
 	question_ctx:            rawptr,
 	mcp:                     ^Mcp_Manager,
 	command_timeout_ms:      u64,
+	// Routing / guard analogs (all optional, "" / false = off):
+	architect_model:         string, // escalation target when the loop stagnates
+	small_model:             string, // cheap model hint for delegate subagents (applied by hosts)
+	auto_verify:             bool,   // run detected verification after edit batches
 }
 
 // ---------- Schema helpers ----------
@@ -802,7 +806,6 @@ tool_list_dir :: proc(ctx: ^Tool_Context, args: map[string]json.Value) -> (strin
 	return out, false
 }
 
-@(private = "file")
 is_probably_binary :: proc(data: []byte) -> bool {
 	probe := min(len(data), 1024)
 	for i := 0; i < probe; i += 1 {
@@ -1014,33 +1017,15 @@ tool_semantic_search :: proc(ctx: ^Tool_Context, args: map[string]json.Value) ->
 	if l, ok_l := tool_arg_int(args, "limit"); ok_l && l > 0 {
 		limit = min(int(l), 50)
 	}
-	terms := tokenize_terms(query)
-	if len(terms) == 0 {
+	if len(tokenize_terms(query)) == 0 {
 		return "semantic_search: query contains no searchable terms", true
 	}
-	hits := make([dynamic]Semantic_Hit)
-	semantic_walk(ctx.workspace, "", prefix, terms, &hits)
+	// TF-IDF index ranking (vector_index.odin) replaces plain keyword counts.
+	hits := semantic_search_tfidf(ctx.workspace, query, prefix, limit)
 	if len(hits) == 0 {
 		return fmt.aprintf("No results found for query: %s", query), false
 	}
-	// Rank by matched-term count; prefer path matches as a small bonus.
-	for i := 1; i < len(hits); i += 1 {
-		for j := i; j > 0 && hits[j].score > hits[j - 1].score; j -= 1 {
-			hits[j], hits[j - 1] = hits[j - 1], hits[j]
-		}
-	}
-	b := strings.builder_make()
-	for h, i in hits {
-		if i >= limit {
-			break
-		}
-		text := h.text
-		if len(text) > 200 {
-			text = text[:200]
-		}
-		fmt.sbprintf(&b, "%s:%d (score %d): %s\n", h.path, h.line, h.score, text)
-	}
-	return strings.to_string(b), false
+	return tfidf_format_hits(hits), false
 }
 
 tool_run_command :: proc(ctx: ^Tool_Context, args: map[string]json.Value) -> (string, bool) {
@@ -1087,7 +1072,7 @@ tool_run_command :: proc(ctx: ^Tool_Context, args: map[string]json.Value) -> (st
 		log_dir := path_join(ctx.workspace, ".yggdrasil")
 		_ = os.make_directory_all(log_dir)
 		log_path := path_join(log_dir, fmt.aprintf("shell-bg-%d.log", now_ms()))
-		lf, lerr := os.open(log_path, os.O_WRONLY | os.O_CREATE | os.O_TRUNC)
+		lf, lerr := os.open(log_path, os.O_WRONLY | os.O_CREATE | os.O_TRUNC | os.O_INHERITABLE)
 		if lerr != nil {
 			return fmt.aprintf("run_command: cannot create background log: %v", lerr), true
 		}

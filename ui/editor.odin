@@ -202,6 +202,7 @@ save_tab :: proc(app: ^App, tab: ^Editor_Tab) {
 // ---------- undo/redo (snapshot-based, time-coalesced) ----------
 
 snapshot_tab :: proc(tab: ^Editor_Tab) {
+	tab.folds_dirty = true
 	now := now_ms_local()
 	if now - tab.last_snap_ms < 600 && len(tab.undo_stack) > 0 {
 		return // coalesce typing bursts into one undo step
@@ -238,6 +239,8 @@ restore_tab_text :: proc(tab: ^Editor_Tab, text: string) {
 		append(&tab.lines, "")
 	}
 	tab.sel_active = false
+	tab.folds_dirty = true
+	clear(&tab.fold_collapsed)
 	clamp_cursor(tab)
 	tab.dirty = joined_text(tab, context.temp_allocator) != tab.baseline
 }
@@ -273,6 +276,160 @@ clamp_cursor :: proc(tab: ^Editor_Tab) {
 	if tab.sel_active {
 		tab.sel_line = clampi(tab.sel_line, 0, len(tab.lines) - 1)
 		tab.sel_col = clampi(tab.sel_col, 0, len(tab.lines[tab.sel_line]))
+	}
+	// Never leave the cursor on a folded-away line.
+	if tab.folds_computed && is_fold_hidden(tab, tab.cursor_line) {
+		tab.cursor_line = fold_containing(tab, tab.cursor_line)
+		tab.cursor_col = min(tab.cursor_col, len(tab.lines[tab.cursor_line]))
+	}
+}
+
+// ---------- folding (indent-based) ----------
+
+fold_indent_of :: proc(line: string) -> int {
+	n := 0
+	for i in 0..<len(line) {
+		if line[i] == ' ' {
+			n += 1
+		} else if line[i] == '\t' {
+			n += 4
+		} else {
+			break
+		}
+	}
+	return n
+}
+
+compute_folds :: proc(tab: ^Editor_Tab) {
+	clear(&tab.folds)
+	for i in 0..<len(tab.lines) {
+		if len(strings.trim_space(tab.lines[i])) == 0 {
+			continue
+		}
+		ind := fold_indent_of(tab.lines[i])
+		last := i
+		j := i + 1
+		for j < len(tab.lines) {
+			if len(strings.trim_space(tab.lines[j])) == 0 {
+				j += 1
+				continue
+			}
+			if fold_indent_of(tab.lines[j]) > ind {
+				last = j
+				j += 1
+			} else {
+				break
+			}
+		}
+		if last - i >= 2 {
+			append(&tab.folds, Fold_Range{start = i, end = last})
+		}
+	}
+	tab.folds_computed = true
+	tab.folds_dirty = false
+	// Prune collapsed state for folds that no longer exist.
+	if len(tab.fold_collapsed) > 0 {
+		stale := make([dynamic]int, context.temp_allocator)
+		for k in tab.fold_collapsed {
+			if _, found := fold_at(tab, k); !found {
+				append(&stale, k)
+			}
+		}
+		for k in stale {
+			delete_key(&tab.fold_collapsed, k)
+		}
+	}
+}
+
+fold_at :: proc(tab: ^Editor_Tab, line: int) -> (Fold_Range, bool) {
+	for f in tab.folds {
+		if f.start == line {
+			return f, true
+		}
+	}
+	return Fold_Range{}, false
+}
+
+fold_is_collapsed :: proc(tab: ^Editor_Tab, start: int) -> bool {
+	if tab.fold_collapsed == nil {
+		return false
+	}
+	v, ok := tab.fold_collapsed[start]
+	return ok && v
+}
+
+is_fold_hidden :: proc(tab: ^Editor_Tab, line: int) -> bool {
+	if !tab.folds_computed {
+		return false
+	}
+	for f in tab.folds {
+		if line > f.start && line <= f.end && fold_is_collapsed(tab, f.start) {
+			return true
+		}
+	}
+	return false
+}
+
+// Start line of the collapsed fold hiding `line`, or the line itself.
+fold_containing :: proc(tab: ^Editor_Tab, line: int) -> int {
+	for f in tab.folds {
+		if line > f.start && line <= f.end && fold_is_collapsed(tab, f.start) {
+			return f.start
+		}
+	}
+	return line
+}
+
+visible_line_indices :: proc(tab: ^Editor_Tab) -> [dynamic]int {
+	// Mark hidden lines from every collapsed fold first (folds nest, so a
+	// single advancing pointer would miss inner collapsed folds).
+	hidden := make([]bool, len(tab.lines), context.temp_allocator)
+	for f in tab.folds {
+		if fold_is_collapsed(tab, f.start) {
+			for li in f.start + 1..=min(f.end, len(tab.lines) - 1) {
+				hidden[li] = true
+			}
+		}
+	}
+	vis := make([dynamic]int, context.temp_allocator)
+	for li in 0..<len(tab.lines) {
+		if !hidden[li] {
+			append(&vis, li)
+		}
+	}
+	return vis
+}
+
+visible_index_of :: proc(vis: [dynamic]int, line: int) -> int {
+	for v, i in vis {
+		if v == line {
+			return i
+		}
+	}
+	return -1
+}
+
+// Nearest visible line at or below `from` scanning downward (dir=-1) or
+// upward (dir=+1); returns -1 when none exists in that direction.
+next_visible_from :: proc(tab: ^Editor_Tab, from: int, dir: int) -> int {
+	i := from
+	for i >= 0 && i < len(tab.lines) {
+		if !is_fold_hidden(tab, i) {
+			return i
+		}
+		i += dir
+	}
+	return -1
+}
+
+toggle_fold :: proc(tab: ^Editor_Tab, start: int) {
+	if tab.fold_collapsed == nil {
+		tab.fold_collapsed = make(map[int]bool)
+	}
+	tab.fold_collapsed[start] = !fold_is_collapsed(tab, start)
+	if fold_is_collapsed(tab, start) && is_fold_hidden(tab, tab.cursor_line) {
+		tab.cursor_line = start
+		tab.cursor_col = min(tab.cursor_col, len(tab.lines[start]))
 	}
 }
 
@@ -552,7 +709,9 @@ editor_handle_keys :: proc(app: ^App) {
 		if tab.cursor_col > 0 {
 			tab.cursor_col = prev_boundary(line, tab.cursor_col)
 		} else if tab.cursor_line > 0 && !extend {
-			tab.cursor_line -= 1
+			if nl := next_visible_from(tab, tab.cursor_line - 1, -1); nl >= 0 {
+				tab.cursor_line = nl
+			}
 			tab.cursor_col = len(tab.lines[tab.cursor_line])
 		}
 	case key_hit(rl.KeyboardKey.RIGHT):
@@ -561,13 +720,17 @@ editor_handle_keys :: proc(app: ^App) {
 		if tab.cursor_col < len(line) {
 			tab.cursor_col = next_boundary(line, tab.cursor_col)
 		} else if tab.cursor_line + 1 < len(tab.lines) && !extend {
-			tab.cursor_line += 1
+			if nl := next_visible_from(tab, tab.cursor_line + 1, 1); nl >= 0 {
+				tab.cursor_line = nl
+			}
 			tab.cursor_col = 0
 		}
 	case key_hit(rl.KeyboardKey.UP):
 		set_anchor(tab, extend)
 		if tab.cursor_line > 0 {
-			tab.cursor_line -= 1
+			if nl := next_visible_from(tab, tab.cursor_line - 1, -1); nl >= 0 {
+				tab.cursor_line = nl
+			}
 			tab.cursor_col = min(tab.cursor_col, len(tab.lines[tab.cursor_line]))
 			for tab.cursor_col > 0 && (tab.lines[tab.cursor_line][tab.cursor_col] & 0xC0) == 0x80 {
 				tab.cursor_col -= 1
@@ -576,7 +739,9 @@ editor_handle_keys :: proc(app: ^App) {
 	case key_hit(rl.KeyboardKey.DOWN):
 		set_anchor(tab, extend)
 		if tab.cursor_line + 1 < len(tab.lines) {
-			tab.cursor_line += 1
+			if nl := next_visible_from(tab, tab.cursor_line + 1, 1); nl >= 0 {
+				tab.cursor_line = nl
+			}
 			tab.cursor_col = min(tab.cursor_col, len(tab.lines[tab.cursor_line]))
 		}
 	case rl.IsKeyPressed(rl.KeyboardKey.HOME):
@@ -617,19 +782,23 @@ editor_handle_keys :: proc(app: ^App) {
 	}
 }
 
-ensure_visible :: proc(tab: ^Editor_Tab, body_h: int) {
+// first_line is an offset into the *visible* line list (fold-aware).
+ensure_visible :: proc(tab: ^Editor_Tab, body_h: int, vis: [dynamic]int) {
 	lh := int(line_h(ED_FONT))
 	visible := max(1, body_h / lh)
-	if tab.cursor_line < tab.first_line {
-		tab.first_line = tab.cursor_line
-	}
-	if tab.cursor_line >= tab.first_line + visible {
-		tab.first_line = tab.cursor_line - visible + 1
+	vi := visible_index_of(vis, tab.cursor_line)
+	if vi >= 0 {
+		if vi < tab.first_line {
+			tab.first_line = vi
+		}
+		if vi >= tab.first_line + visible {
+			tab.first_line = vi - visible + 1
+		}
 	}
 	if tab.first_line < 0 {
 		tab.first_line = 0
 	}
-	max_first := max(0, len(tab.lines) - visible)
+	max_first := max(0, len(vis) - visible)
 	if tab.first_line > max_first {
 		tab.first_line = max_first
 	}
@@ -1171,13 +1340,17 @@ draw_code_view :: proc(app: ^App, tab: ^Editor_Tab, x, y, w, h: int) {
 	digits := len(fmt.tprintf("%d", len(tab.lines)))
 	gutter_w := (digits + 2) * 10 + 8
 	mx, my := mouse_xy()
-	ensure_visible(tab, h)
+	if tab.folds_dirty || (!tab.folds_computed && len(tab.lines) > 0) {
+		compute_folds(tab)
+	}
+	vis := visible_line_indices(tab)
 
 	wheel := rl.GetMouseWheelMove()
 	if in_rect(mx, my, f32(x), f32(y), f32(w), f32(h)) && wheel != 0 {
 		tab.first_line -= int(wheel * 3)
 		if tab.first_line < 0 { tab.first_line = 0 }
 	}
+	ensure_visible(tab, h, vis)
 	char_w := text_w("M", ED_FONT, mono = true)
 	if char_w <= 0 { char_w = 8 }
 	text_x := x + gutter_w + 8
@@ -1187,14 +1360,16 @@ draw_code_view :: proc(app: ^App, tab: ^Editor_Tab, x, y, w, h: int) {
 	vline(f32(x + gutter_w), f32(y), f32(h), th.border)
 
 	rl.BeginScissorMode(ci(x), ci(y), ci(w), ci(h))
-	cy_cursor := y + (tab.cursor_line - tab.first_line) * lh
-	if tab.cursor_line >= tab.first_line {
+	cursor_vi := visible_index_of(vis, tab.cursor_line)
+	cy_cursor := y + (cursor_vi - tab.first_line) * lh
+	if cursor_vi >= tab.first_line {
 		fill_rect(f32(x + gutter_w + 1), f32(cy_cursor), f32(w - gutter_w - 1), f32(lh), mix_color(th.panel, th.fg, 0.035))
 	}
 	sl, sc, el, ec, sel_active := sel_range(tab)
 	matches := app.find_open ? find_matches(tab, app.find_text) : make([dynamic][2]int, context.temp_allocator)
-	for li in tab.first_line..<len(tab.lines) {
-		ly := y + (li - tab.first_line) * lh
+	for vi in tab.first_line..<len(vis) {
+		li := vis[vi]
+		ly := y + (vi - tab.first_line) * lh
 		if ly > y + h {
 			break
 		}
@@ -1222,6 +1397,20 @@ draw_code_view :: proc(app: ^App, tab: ^Editor_Tab, x, y, w, h: int) {
 		// line number
 		num_col := li == tab.cursor_line ? th.fg : th.muted
 		draw_text(fmt.tprintf("%d", li + 1), x + gutter_w - 8 - int(text_w(fmt.tprintf("%d", li + 1), ED_FONT, mono = true)), ly + 1, ED_FONT, num_col, mono = true)
+		// fold marker + collapsed-range suffix
+		if fr, is_fold := fold_at(tab, li); is_fold {
+			collapsed := fold_is_collapsed(tab, li)
+			marker := collapsed ? "▸" : "▾"
+			mhot := in_rect(mx, my, f32(x + 2), f32(ly), f32(14), f32(lh))
+			draw_text(marker, x + 3, ly + 2, 11, mhot ? th.accent2 : th.muted, mono = true)
+			if collapsed {
+				suffix := fmt.tprintf(" … %d lines", fr.end - fr.start)
+				sx_end := text_x - int(tab.scroll_x) + int(text_w(line, ED_FONT, mono = true)) + 8
+				if sx_end < x + w - 90 {
+					draw_text(suffix, sx_end, ly + 1, ED_FONT, th.muted, mono = true)
+				}
+			}
+		}
 	}
 	// caret
 	if app.focus == .editor && int(rl.GetTime() * 2) % 2 == 0 {
@@ -1244,9 +1433,22 @@ draw_code_view :: proc(app: ^App, tab: ^Editor_Tab, x, y, w, h: int) {
 
 	// Mouse selection / placement.
 	hover_body := in_rect(mx, my, f32(x + gutter_w), f32(y), f32(w - gutter_w), f32(h))
+	// Fold gutter clicks toggle folds (marker column at the gutter's left).
+	if clicked() && in_rect(mx, my, f32(x + 2), f32(y), f32(16), f32(h)) {
+		vi := clampi(tab.first_line + int((my - f32(y)) / f32(lh)), 0, max(0, len(vis) - 1))
+		if len(vis) > 0 {
+			li := vis[vi]
+			if _, is_fold := fold_at(tab, li); is_fold {
+				toggle_fold(tab, li)
+				vis = visible_line_indices(tab)
+				ensure_visible(tab, h, vis)
+			}
+		}
+	}
 	if hover_body && clicked() {
 		app.focus = .editor
-		li := clampi(tab.first_line + int((my - f32(y)) / f32(lh)), 0, len(tab.lines) - 1)
+		vi := clampi(tab.first_line + int((my - f32(y)) / f32(lh)), 0, max(0, len(vis) - 1))
+		li := len(vis) > 0 ? vis[vi] : 0
 		col := pos_to_col(tab.lines[li], (mx - f32(text_x) + tab.scroll_x) / char_w)
 		tab.cursor_line = li
 		tab.cursor_col = col
@@ -1257,7 +1459,8 @@ draw_code_view :: proc(app: ^App, tab: ^Editor_Tab, x, y, w, h: int) {
 	}
 	if tab.dragging {
 		if rl.IsMouseButtonDown(rl.MouseButton.LEFT) && hover_body {
-			li := clampi(tab.first_line + int((my - f32(y)) / f32(lh)), 0, len(tab.lines) - 1)
+			vi := clampi(tab.first_line + int((my - f32(y)) / f32(lh)), 0, max(0, len(vis) - 1))
+			li := len(vis) > 0 ? vis[vi] : 0
 			col := pos_to_col(tab.lines[li], (mx - f32(text_x) + tab.scroll_x) / char_w)
 			tab.cursor_line = li
 			tab.cursor_col = col

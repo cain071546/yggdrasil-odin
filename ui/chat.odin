@@ -593,6 +593,11 @@ SLASH_ITEMS := []Slash_Item{
 	{"/memory", "project memory"},
 	{"/hardware", "platform info"},
 	{"/mcp", "MCP servers"},
+	{"/journal", "replay run journal"},
+	{"/diagnostics", "write diagnostics bundle"},
+	{"/repomap", "workspace symbol map"},
+	{"/engine", "assess local engines"},
+	{"/autotune", "rank llama configs for a GGUF"},
 	{"/clear", "clear conversation"},
 	{"/exit", "quit"},
 }

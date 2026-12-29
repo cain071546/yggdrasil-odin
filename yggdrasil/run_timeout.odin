@@ -9,10 +9,12 @@ import "core:time"
 COMMAND_OUTPUT_LIMIT :: 30_001
 
 run_with_timeout :: proc(cwd: string, command: []string, timeout_ms: u64) -> (state: os.Process_State, stdout, stderr: []byte, timed_out: bool, err: os.Error) {
-	out_f := os.create_temp_file("", "ygg-out-*") or_return
+	// .Inheritable is required: without it the child's std handles are
+	// invalid on Windows and cmd.exe exits 1 with no output.
+	out_f := os.create_temp_file("", "ygg-out-*", {.Inheritable}) or_return
 	out_path := clone_path(os.name(out_f))
 	defer { _ = os.close(out_f); _ = os.remove(out_path); delete(out_path) }
-	err_f := os.create_temp_file("", "ygg-err-*") or_return
+	err_f := os.create_temp_file("", "ygg-err-*", {.Inheritable}) or_return
 	err_path := clone_path(os.name(err_f))
 	defer { _ = os.close(err_f); _ = os.remove(err_path); delete(err_path) }
 

@@ -161,7 +161,7 @@ compute_layout :: proc(app: ^App, sw, sh: int) -> Layout {
 	comp_h := composer_height(app, min(cw - 20, 940))
 	approval_h := pending ? APPROVAL_H + 6 : 0
 	queue_h := len(app.queued) > 0 ? 36 : 0
-	term_h := app.show_term ? 190 : 0
+	term_h := app.show_term ? 222 : 0
 	body_y := HEADER_H
 	body_h := sh - HEADER_H - STATUS_H
 	chat_h := body_h - comp_h - approval_h - queue_h - term_h - 18

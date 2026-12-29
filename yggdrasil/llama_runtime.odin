@@ -249,7 +249,7 @@ llama_spawn_logged :: proc(args: []string, working_dir: string, log_path: string
 		if dir := filepath.dir(log_path); len(dir) > 0 {
 			_ = os.make_directory_all(dir)
 		}
-		if f, ferr := os.open(log_path, os.O_WRONLY | os.O_CREATE | os.O_TRUNC); ferr == nil {
+		if f, ferr := os.open(log_path, os.O_WRONLY | os.O_CREATE | os.O_TRUNC | os.O_INHERITABLE); ferr == nil {
 			logf = f
 		}
 	}

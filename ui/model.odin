@@ -107,6 +107,16 @@ Editor_Tab :: struct {
 	undo_stack:  [dynamic]string,
 	redo_stack:  [dynamic]string,
 	last_snap_ms: u64,
+	// indent-based code folding (editor analog of CodeMirror folding)
+	folds:          [dynamic]Fold_Range,
+	fold_collapsed: map[int]bool, // fold start line -> collapsed?
+	folds_dirty:    bool,
+	folds_computed: bool,
+}
+
+Fold_Range :: struct {
+	start: int, // first line (header, always visible)
+	end:   int, // last hidden line when collapsed
 }
 
 Tree_Row :: struct {
@@ -132,7 +142,21 @@ Term_Job :: struct {
 	app:     ^App,
 	cwd:     string,
 	cmd:     string,
+	shell:   string,
 	scratch: rawptr, // ^mem.Scratch owned by this job's thread context
+}
+
+// One terminal tab's saved state (the App's term_* fields hold the active
+// session; snapshots are swapped in/out on tab switch).
+Term_Session :: struct {
+	name:   string,
+	shell:  string, // cmd | powershell | pwsh | git-bash | wsl
+	lines:  [dynamic]string,
+	input:  string,
+	cursor: int,
+	cwd:    string,
+	scroll: f32,
+	stick:  bool,
 }
 
 Inbox_Event :: struct {
@@ -327,6 +351,9 @@ App :: struct {
 	term_scroll:    f32,
 	term_stick:     bool,
 	term_busy:      bool,
+	term_sessions:  [dynamic]Term_Session,
+	term_cur:       int,
+	term_shell:     string,
 
 	// sessions filter / edit-resend
 	session_filter: string,

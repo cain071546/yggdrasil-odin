@@ -86,10 +86,16 @@ tools_json_schema :: proc(params: Tool_Parameters) -> string {
 	return strings.clone(jw_string(&w))
 }
 
-// Parses a tool-arguments JSON string into a map (lenient: malformed -> empty map).
+// Parses a tool-arguments JSON string into a map (lenient: malformed ->
+// repair attempt via repair_truncated_json, else empty map).
 @(private = "file")
 parse_arguments_string :: proc(s: string) -> map[string]json.Value {
 	parsed, ok := json_parse(s)
+	if !ok {
+		if repaired, rok := repair_truncated_json(s); rok {
+			parsed, ok = json_parse(repaired)
+		}
+	}
 	if !ok {
 		return make(map[string]json.Value)
 	}
@@ -106,6 +112,11 @@ arguments_to_object_value :: proc(a: Tool_Call_Arguments) -> json.Value {
 	switch x in a {
 	case string:
 		parsed, ok := json_parse(x)
+		if !ok {
+			if repaired, rok := repair_truncated_json(x); rok {
+				parsed, ok = json_parse(repaired)
+			}
+		}
 		if ok {
 			if _, is_obj := parsed.(json.Object); is_obj {
 				return parsed

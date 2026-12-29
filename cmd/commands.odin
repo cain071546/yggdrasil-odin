@@ -81,6 +81,11 @@ Slash_Kind :: enum {
 	tools,
 	memory,
 	clear,
+	journal,
+	diagnostics,
+	repomap,
+	engine,
+	autotune,
 	help,
 	exit,
 }
@@ -116,6 +121,11 @@ SLASH_COMMANDS := []Slash_Spec{
 	{"/tools",    nil,                          "/tools",              "List registered agent tools"},
 	{"/memory",   nil,                          "/memory",             "View persisted project session memory"},
 	{"/clear",    nil,                          "/clear",              "Reset conversation memory"},
+	{"/journal",  nil,                          "/journal",            "Replay the append-only run journal (hash-chained audit log)"},
+	{"/diagnostics", nil,                       "/diagnostics",        "Write a redacted diagnostics bundle (JSON+MD) and report paths"},
+	{"/repomap",  nil,                          "/repomap [focus]",    "Show the workspace symbol map (RepoMap)"},
+	{"/engine",   nil,                          "/engine",             "Assess available local inference engines"},
+	{"/autotune", nil,                          "/autotune <model.gguf>", "Rank llama.cpp configs for a GGUF model (fit-based estimates)"},
 	{"/help",     nil,                          "/help",               "Show available slash commands"},
 	{"/exit",     []string{"/quit"},             "/exit",               "Exit yggdrasil"},
 }
@@ -221,6 +231,16 @@ parse_slash_command :: proc(input: string) -> Slash_Command {
 		result.kind = .memory
 	case "/clear":
 		result.kind = .clear
+	case "/journal":
+		result.kind = .journal
+	case "/diagnostics":
+		result.kind = .diagnostics
+	case "/repomap":
+		result.kind = .repomap
+	case "/engine":
+		result.kind = .engine
+	case "/autotune":
+		result.kind = .autotune
 	case "/help":
 		result.kind = .help
 	case "/exit", "/quit":
@@ -557,10 +577,10 @@ execute_slash_command :: proc(app: ^App, cmd: Slash_Command) -> Command_Outcome 
 	case .stats:
 		b := strings.builder_make()
 		elapsed := yggdrasil.now_ms() - app.started_ms
-		fmt.sbprintf(&b, "Session stats:\n  turns:              %d\n  model calls:        %d\n  tool calls:         %d (ok: %d, failed: %d)\n  prompt tokens:      %d\n  completion tokens:  %d\n  total tokens:       %d\n  session duration:   %d ms",
+		fmt.sbprintf(&b, "Session stats:\n  turns:              %d\n  model calls:        %d\n  tool calls:         %d (ok: %d, failed: %d)\n  prompt tokens:      %d\n  completion tokens:  %d\n  total tokens:       %d\n  estimated cost:     %s\n  session duration:   %d ms",
 			app.stats.turns, app.loop.total_model_calls, app.stats.tool_calls, app.stats.successful_tool_calls,
 			app.stats.failed_tool_calls, app.loop.total_prompt_tokens, app.loop.total_completion_tokens,
-			app.loop.total_tokens, elapsed)
+			app.loop.total_tokens, yggdrasil.fmt_cost_usd(yggdrasil.estimate_cost_usd(app.provider_name, app.model, app.loop.total_prompt_tokens, app.loop.total_completion_tokens)), elapsed)
 		return Command_Outcome{kind = .handled, message = strings.to_string(b)}
 	case .undo:
 		restored, ok := yggdrasil.checkpoint_undo(&app.checkpoints)
@@ -579,6 +599,42 @@ execute_slash_command :: proc(app: ^App, cmd: Slash_Command) -> Command_Outcome 
 		return handle_commit(app, cmd.arg, cmd.has_arg)
 	case .verify:
 		return handle_verify(app, cmd.arg, cmd.has_arg)
+	case .journal:
+		return Command_Outcome{kind = .handled, message = yggdrasil.journal_replay_summary(app.workspace)}
+	case .diagnostics:
+		stats_text := fmt.aprintf("turns: %d\nmodel calls: %d\ntool calls: %d (ok: %d, failed: %d)\nprompt tokens: %d\ncompletion tokens: %d\ntotal tokens: %d",
+			app.stats.turns, app.loop.total_model_calls, app.stats.tool_calls, app.stats.successful_tool_calls,
+			app.stats.failed_tool_calls, app.loop.total_prompt_tokens, app.loop.total_completion_tokens, app.loop.total_tokens)
+		jp, mp, derr := yggdrasil.write_diagnostics_bundle(yggdrasil.Diagnostics_Input{
+			workspace = app.workspace, provider_name = app.provider_name, model = app.model, stats_text = stats_text,
+		})
+		if len(derr) > 0 {
+			return Command_Outcome{kind = .handled, message = fmt.aprintf("x Diagnostics failed: %s", derr)}
+		}
+		return Command_Outcome{kind = .handled, message = fmt.aprintf("Diagnostics written:\n  %s\n  %s", jp, mp)}
+	case .repomap:
+		rm := yggdrasil.build_repo_map(app.workspace, cmd.arg)
+		if len(rm) == 0 {
+			return Command_Outcome{kind = .handled, message = "RepoMap: workspace has too few symbol-bearing source files to map."}
+		}
+		return Command_Outcome{kind = .handled, message = rm}
+	case .engine:
+		e := yggdrasil.select_inference_engine(app.workspace)
+		return Command_Outcome{kind = .handled, message = fmt.aprintf("Best available local engine: %s — %s (available: %v)\nCandidates: llama-swap proxy (multi-model), bundled llama-server, external YGGDRASIL_LLAMA_SERVER, Ollama (OLLAMA_HOST).", e.name, e.detail, e.available)}
+	case .autotune:
+		if !cmd.has_arg || len(strings.trim_space(cmd.arg)) == 0 {
+			return Command_Outcome{kind = .handled, message = "Usage: /autotune <model.gguf> (fit-based ranking; use --autotune-bench CLI flag to measure)"}
+		}
+		hw := yggdrasil.detect_hardware()
+		b := strings.builder_make()
+		fmt.sbprintf(&b, "Autotune candidates for %s:\n", cmd.arg)
+		for c, i in yggdrasil.autotune_candidates(cmd.arg, hw) {
+			fmt.sbprintf(&b, "  %d. %s\n", i + 1, yggdrasil.autotune_describe(c))
+		}
+		if prev := yggdrasil.autotune_load_best(cmd.arg, hw); len(prev) > 0 {
+			fmt.sbprintf(&b, "Saved best: %s\n", prev)
+		}
+		return Command_Outcome{kind = .handled, message = strings.to_string(b)}
 	}
 	return Command_Outcome{kind = .handled}
 }

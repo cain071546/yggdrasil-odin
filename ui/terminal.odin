@@ -1,11 +1,13 @@
 package ui
 
-// Terminal dock (locode Shell, simplified): one shell session at the bottom
-// of the centre column. Commands run via cmd.exe capture on a background
-// thread (each with its own scratch temp allocator, like the agent worker);
-// output streams into the dock when the command finishes. Interactive PTY
-// programs are not supported — use the agent's run_command tool or an
-// external terminal for those.
+// Terminal dock (Locode Shell analog): multiple shell tabs at the bottom
+// of the centre column, each with its own shell (cmd / powershell / pwsh /
+// git-bash / wsl) chosen from the tab strip. Commands run via capture on a
+// background thread (each with its own scratch temp allocator, like the
+// agent worker); output streams into the dock when the command finishes.
+// Interactive PTY programs are not supported — use the agent's run_command
+// tool or an external terminal for those. The App term_* fields hold the
+// active tab; Term_Session snapshots swap in/out on tab switches.
 
 import rl "vendor:raylib"
 import "core:fmt"
@@ -17,6 +19,95 @@ import "core:strings"
 import "core:thread"
 
 import yggdrasil "../yggdrasil"
+
+term_shell_names :: proc() -> [5]string {
+	return {"cmd", "powershell", "pwsh", "git-bash", "wsl"}
+}
+
+term_ensure_sessions :: proc(app: ^App) {
+	if len(app.term_sessions) == 0 {
+		append(&app.term_sessions, Term_Session{name = "cmd 1", shell = "cmd", cwd = app.term_cwd})
+		app.term_cur = 0
+	}
+	if len(app.term_shell) == 0 {
+		app.term_shell = len(app.term_sessions) > 0 ? app.term_sessions[app.term_cur].shell : "cmd"
+		if len(app.term_shell) == 0 {
+			app.term_shell = "cmd"
+		}
+	}
+}
+
+term_save_active :: proc(app: ^App) {
+	term_ensure_sessions(app)
+	s := &app.term_sessions[app.term_cur]
+	s.lines = app.term_lines
+	s.input = app.term_input
+	s.cursor = app.term_cursor
+	s.cwd = app.term_cwd
+	s.scroll = app.term_scroll
+	s.stick = app.term_stick
+	s.shell = app.term_shell
+}
+
+term_load_active :: proc(app: ^App, idx: int) {
+	s := &app.term_sessions[idx]
+	app.term_lines = s.lines
+	app.term_input = s.input
+	app.term_cursor = s.cursor
+	app.term_cwd = len(s.cwd) > 0 ? s.cwd : app.term_cwd
+	app.term_scroll = s.scroll
+	app.term_stick = s.stick
+	app.term_shell = len(s.shell) > 0 ? s.shell : "cmd"
+	s.lines = {}
+	s.input = ""
+	s.cursor = 0
+	s.scroll = 0
+}
+
+term_switch_session :: proc(app: ^App, idx: int) {
+	term_ensure_sessions(app)
+	if app.term_busy || idx == app.term_cur || idx < 0 || idx >= len(app.term_sessions) {
+		return
+	}
+	term_save_active(app)
+	app.term_cur = idx
+	term_load_active(app, idx)
+}
+
+term_new_session :: proc(app: ^App) {
+	term_ensure_sessions(app)
+	if app.term_busy {
+		return
+	}
+	term_save_active(app)
+	shell := len(app.term_shell) > 0 ? app.term_shell : "cmd"
+	append(&app.term_sessions, Term_Session{
+		name = fmt.aprintf("%s %d", shell, len(app.term_sessions) + 1),
+		shell = shell,
+		cwd = app.term_cwd,
+	})
+	app.term_cur = len(app.term_sessions) - 1
+	term_load_active(app, app.term_cur)
+	app.term_stick = true
+}
+
+term_cycle_shell :: proc(app: ^App) {
+	term_ensure_sessions(app)
+	if app.term_busy {
+		return
+	}
+	shells := term_shell_names()
+	cur := 0
+	for s, i in shells {
+		if s == app.term_shell {
+			cur = i
+			break
+		}
+	}
+	app.term_shell = shells[(cur + 1) % len(shells)]
+	app.term_sessions[app.term_cur].shell = app.term_shell
+	append_term_line(app, fmt.aprintf("[shell: %s]", app.term_shell))
+}
 
 append_term_line :: proc(app: ^App, line: string) {
 	append(&app.term_lines, strings.clone(line))
@@ -76,7 +167,7 @@ run_terminal_command :: proc(app: ^App) {
 		app.focus = .composer
 		return
 	case "help":
-		append_term_line(app, "Terminal runs each line via cmd.exe. Builtins: cd <path>, pwd, clear, exit.")
+		append_term_line(app, "Terminal runs each line via the tab's shell (cmd/powershell/pwsh/git-bash/wsl — cycle with the shell button). Builtins: cd <path>, pwd, clear, exit.")
 		append_term_line(app, "Long-running interactive programs need an external terminal.")
 		return
 	}
@@ -90,6 +181,7 @@ run_terminal_command :: proc(app: ^App) {
 	job.app = app
 	job.cwd = strings.clone(app.term_cwd)
 	job.cmd = strings.clone(line)
+	job.shell = strings.clone(len(app.term_shell) > 0 ? app.term_shell : "cmd")
 	job.scratch = scratch
 	app.term_busy = true
 	app.term_stick = true
@@ -105,7 +197,7 @@ os_is_dir :: proc(p: string) -> bool {
 term_worker_proc :: proc(data: rawptr) {
 	job := cast(^Term_Job)data
 	app := job.app
-	out, code, ok := run_shell_capture(job.cwd, job.cmd)
+	out, code, ok := run_shell_capture_shelled(job.cwd, job.cmd, job.shell)
 	text := out
 	if !ok {
 		text = strings.concatenate({out, "\n[failed to run command]"})
@@ -135,8 +227,9 @@ draw_terminal :: proc(app: ^App, x, y, w, h: int) {
 	soft_shadow(f32(x), f32(y), f32(w), f32(h), 12, 10, th.shadow, 3)
 	fill_round(f32(x), f32(y), f32(w), f32(h), 12, th.code_bg)
 	stroke_round(f32(x), f32(y), f32(w), f32(h), 12, 1, th.border)
-	// header
-	head_h := 36
+	term_ensure_sessions(app)
+	// header (row 1: title/cwd/actions, row 2: session tabs + shell picker)
+	head_h := 64
 	fill_round(f32(x + 1), f32(y + 1), f32(w - 2), f32(head_h - 1), 11, th.side)
 	fill_rect(f32(x + 1), f32(y + head_h - 10), f32(w - 2), 10, th.side)
 	hline(f32(x + 1), f32(y + head_h), f32(w - 2), th.border)
@@ -169,6 +262,40 @@ draw_terminal :: proc(app: ^App, x, y, w, h: int) {
 	cx -= 106
 	if ed_button_icon("To agent", .arrow_up, cx, y + 5, 100, 26, len(app.term_lines) > 0, tip = "Send the recent output to the agent as context") {
 		terminal_send_tail_to_agent(app)
+	}
+	// session tabs row
+	{
+		tabs_y := y + 40
+		tx := x + 14
+		for si in 0..<len(app.term_sessions) {
+			label := app.term_sessions[si].name
+			if len(label) == 0 {
+				label = "shell"
+			}
+			chw := int(text_w(label, 12)) + 18
+			hot := in_rect(mx, my, f32(tx), f32(tabs_y), f32(chw), 20)
+			active := si == app.term_cur
+			fill_round(f32(tx), f32(tabs_y), f32(chw), 20, 6, active ? th.accent_soft : (hot ? th.hover : th.panel2))
+			draw_text(label, tx + 9, tabs_y + 4, 12, active ? th.fg : th.fg_dim)
+			if hot {
+				pointer_cursor()
+				set_tooltip(app.term_busy ? "Terminal busy — wait for the current command" : "Switch terminal tab")
+				if clicked() {
+					term_switch_session(app, si)
+				}
+			}
+			tx += chw + 6
+			if tx > x + w - 180 {
+				break
+			}
+		}
+		if ghost_button("+", tx, tabs_y, 24, 20) {
+			term_new_session(app)
+		}
+		shell_label := fmt.tprintf("shell: %s", len(app.term_shell) > 0 ? app.term_shell : "cmd")
+		if ghost_button(shell_label, x + w - 150, tabs_y, 140, 20) {
+			term_cycle_shell(app)
+		}
 	}
 	// output
 	out_y := y + head_h + 1

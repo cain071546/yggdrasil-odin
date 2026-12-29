@@ -3,11 +3,11 @@
 Odin coding agent inspired by [Locode](https://github.com/octavia-23/locode)
 (Rust core + Tauri/React desktop, v0.6.0) — reimplemented as a single Odin
 core library with a CLI and a native raylib desktop UI. This is **not** a 1:1
-port: Locode's journal/autotune/desktop-store subsystems, custom inference
-engines and React frontend were dropped or replaced (see
-[Simplifications](#simplifications-vs-the-rust-original) below), and
-llama-swap multi-model management plus open HuggingFace model search were
-added instead.
+port: Locode's desktop-store and custom inference engines and React
+frontend were dropped or replaced, and several subsystems (journal,
+autotune, verification, RepoMap…) exist as deliberately simplified
+Yggdrasil-native analogs (see below); llama-swap multi-model management
+plus open HuggingFace model search were added instead.
 
 ## Layout
 
@@ -18,7 +18,11 @@ added instead.
   - `tool_parser.odin`, `secret_redactor.odin`
   - `engine_types.odin`, `schema_validator.odin`, `permission_engine.odin`,
     `tool_dispatcher.odin`, `tools.odin`, `memory.odin`, `agent_loop.odin`,
-    `checkpoint.odin`, `llama_runtime.odin`, `llama_swap.odin`
+    `checkpoint.odin`, `llama_runtime.odin`, `llama_swap.odin`, `run_timeout.odin`
+  - analog subsystems: `verify.odin` (auto-verification), `journal.odin`,
+    `repomap.odin`, `vector_index.odin` (TF-IDF), `pricing.odin`,
+    `diagnostics.odin` (metrics + bundles), `autotune.odin` (autotune-lite +
+    engine selection), `hf_models.odin` (HF search/download, GGUF fit, bench)
 - `llama/` - local-inference runtime, **not in this repo** (gitignored): put
   `llama-server.exe` (llama.cpp Vulkan build, with DLLs) and `llama-swap.exe`
   here for local-model / `--swap` modes.
@@ -150,6 +154,8 @@ to override the bundled binaries.
 .\yggdrasil.exe --hf-search "qwen3 4b gguf"
 .\yggdrasil.exe --hf-download "unsloth/Qwen3-4B-GGUF:Qwen3-4B-Q4_K_M.gguf"   # resumable, SHA-256 verified
 .\yggdrasil.exe --benchmark C:\models\qwen3\model.gguf -c 8192               # prefill/gen tok/s
+.\yggdrasil.exe --autotune C:\models\qwen3\model.gguf                        # ranked configs (fit-based)
+.\yggdrasil.exe --autotune C:\models\qwen3\model.gguf --autotune-bench       # measure top configs, save winner
 ```
 
 The UI's **Models** modal (header button) does the same graphically: search
@@ -159,15 +165,61 @@ progress, then **Load** it into the current provider/swap or **Bench** it
 in-place. Downloads land in `--models-dir` or `~/.yggdrasil/models` and use
 the system `curl.exe`.
 
+### Agent guards, verification, journal & routing
+
+Yggdrasil-native analogs of Locode subsystems (simplified, no extra deps):
+
+- **Auto-verification:** after a successful edit batch the loop runs the
+  detected test command (`npm test`, `pytest`, `cargo test`, `go test`,
+  Maven/Gradle, `make test`, or `odin check`) with a timeout and feeds
+  filtered diagnostics back to the model. Disable with `--no-auto-verify`.
+  Manual `/verify [cmd]` also exists in CLI and UI.
+- **Stagnation / recovery / repair guards:** repeated identical tool calls
+  trigger a one-time nudge; transient provider errors (429/5xx/timeouts)
+  retry with backoff; truncated tool-argument JSON is repaired (balanced
+  braces/quotes) at parse time.
+- **Architect + small-model routing:** `--architect <model>` escalates the
+  main loop to that model on stagnation/repeated errors (restored after
+  the turn); `--small-model <model>` routes `explorer` subagents to the
+  cheap model (`architect` subagents prefer the architect model).
+- **Journal:** append-only, hash-chained JSONL audit log at
+  `<workspace>/.yggdrasil/journal.jsonl` (turn/tool/verify events, secrets
+  redacted). `/journal` replays a summary with chain verification.
+  Session snapshots remain the source of truth — this is not event sourcing.
+- **RepoMap:** a token-budgeted symbol map of the workspace (line-scanned
+  declarations, prompt-mention ranked) injected into the system prompt for
+  larger workspaces; `/repomap [focus]` prints it.
+- **TF-IDF index:** `semantic_search` now ranks by tf-idf with a
+  document-level bonus (still no neural embeddings or external index).
+- **Pricing:** `/stats` shows an estimated USD cost from a built-in
+  per-model price table (local providers = 0; approximate list prices).
+- **Metrics & diagnostics:** per-turn token/tool metrics append to
+  `~/.yggdrasil/metrics.jsonl`; `/diagnostics` writes a redacted
+  JSON+Markdown bundle (versions, hardware, engine assessment, stats,
+  journal summary).
+- **Autotune-lite & engine selection:** `--autotune <model.gguf>` ranks
+  llama.cpp configs from the fit estimator; `--autotune-bench` measures
+  the top candidates on a scratch port and persists the winner per
+  (model, GPU) in `~/.yggdrasil/autotune.json`. `/engine` and
+  `/autotune <path>` expose the same assessment in-app. There is no
+  Strata engine — selection is over llama-swap / llama.cpp / Ollama as
+  actually present on the machine.
+- **Editor folding:** indent-based folds in the UI editor (gutter
+  ▾/▸ markers, collapsed-range suffix, fold-aware navigation/clicks).
+- **Terminal tabs & shells:** multiple terminal tabs, each with its own
+  shell (cmd / powershell / pwsh / git-bash / wsl, cycled from the tab
+  strip) in capture mode — no PTY.
+
 ## Simplifications vs. the Rust original
 
 - Non-streaming provider responses.
 - Manual scanners instead of regex-driven tool parsing / secret redaction.
-- Keyword-based `semantic_search` instead of vector embeddings.
-- Simplified agent loop (no stagnation detection, repair coordinator,
-  assertion guard, or durable journal; `--resume` is accepted with a notice).
+- TF-IDF `semantic_search` instead of neural vector embeddings.
+- Simplified agent loop: guard analogs above are deliberately lightweight
+  (no full journal/event-replay, repair coordinator, or assertion guard;
+  `--resume` is accepted with a notice).
 - `/undo` uses in-memory file snapshots instead of git checkpoints.
-- No autotune, custom inference-engine settings (CUDA/Strata), live hardware
+- No custom inference-engine settings (CUDA/Strata), live hardware
   monitor, or desktop store; MCP client and llama-server/llama-swap lifecycle
   are managed, and model downloads with hardware-aware fit/quant selection
   are included (open HuggingFace search instead of a curated catalog).

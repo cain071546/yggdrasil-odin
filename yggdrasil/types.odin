@@ -268,6 +268,7 @@ Agent_Context :: struct {
 	trust_project_mcp:     Maybe(bool)           `json:"trustProjectMcp,omitempty"`,
 	hardware_profile:      Maybe(json.Value)     `json:"hardwareProfile,omitempty"`,
 	architect_model:       Maybe(string)         `json:"architectModel,omitempty"`,
+	small_model:           Maybe(string)         `json:"smallModel,omitempty"`,
 	mode:                  Maybe(Agent_Mode)     `json:"mode,omitempty"`,
 	llama_config:          Maybe(json.Value)     `json:"llamaConfig,omitempty"`,
 	stagnation_thresholds: Maybe(json.Value)     `json:"stagnationThresholds,omitempty"`,

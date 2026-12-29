@@ -96,5 +96,10 @@ You can call tools to inspect and modify the workspace:
 		strings.write_string(&b, extra)
 		strings.write_string(&b, "\n")
 	}
+	// RepoMap analog: compact symbol map for non-trivial workspaces.
+	if rm := build_repo_map(workspace); len(rm) > 0 {
+		strings.write_string(&b, "\n## Codebase map (RepoMap)\n")
+		strings.write_string(&b, rm)
+	}
 	return strings.to_string(b)
 }

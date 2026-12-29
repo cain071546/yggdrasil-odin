@@ -7,6 +7,7 @@ package yggdrasil
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
+import "core:time"
 
 Agent_Event_Kind :: enum {
 	text,
@@ -113,6 +114,43 @@ agent_loop_run :: proc(loop: ^Agent_Loop, user_prompt: string) -> (string, bool)
 		loop.tools = canonical_tool_schemas()
 	}
 	append(&loop.messages, Chat_Message{role = .user, content = user_prompt})
+	journal_append(loop.tool_ctx.workspace, "turn_start", user_prompt)
+
+	// Guard state (stagnation / recovery / routing analogs, per-run locals).
+	run_start_ms := now_ms()
+	start_prompt_toks := loop.total_prompt_tokens
+	start_completion_toks := loop.total_completion_tokens
+	start_tool_calls := loop.total_tool_calls
+	orig_model := provider_get_model(loop.provider)
+	escalated := false
+	last_sig := ""
+	repeat_count := 0
+	error_streak := 0
+	nudged := false
+	verify_runs := 0
+
+	record_finish :: proc(loop: ^Agent_Loop, ok: bool, run_start_ms: u64, start_p: u64, start_c: u64, start_t: u64) {
+		pd := loop.total_prompt_tokens - start_p
+		cd := loop.total_completion_tokens - start_c
+		model_now := provider_get_model(loop.provider)
+		record_turn_metric(Turn_Metric{
+			ts = now_ms(),
+			provider = fmt.aprintf("%v", loop.provider.kind),
+			model = model_now,
+			prompt_tokens = pd,
+			completion_tokens = cd,
+			tool_calls = loop.total_tool_calls - start_t,
+			duration_ms = now_ms() - run_start_ms,
+			estimated_cost_usd = estimate_cost_usd(fmt.aprintf("%v", loop.provider.kind), model_now, pd, cd),
+			ok = ok,
+		})
+		journal_append(loop.tool_ctx.workspace, ok ? "turn_end" : "turn_error", fmt.aprintf("model=%s prompt_tokens=%d completion_tokens=%d tools=%d", model_now, pd, cd, loop.total_tool_calls - start_t))
+	}
+	restore_model :: proc(loop: ^Agent_Loop, escalated: bool, orig: string) {
+		if escalated {
+			provider_set_model(loop.provider, orig)
+		}
+	}
 
 	max_steps := loop.max_steps
 	if max_steps <= 0 {
@@ -122,6 +160,8 @@ agent_loop_run :: proc(loop: ^Agent_Loop, user_prompt: string) -> (string, bool)
 	for step in 0..<max_steps {
 		if loop.cancel_requested != nil && loop.cancel_requested^ {
 			agent_emit(loop, Agent_Event{kind = .info, text = "Run cancelled."})
+			restore_model(loop, escalated, orig_model)
+			record_finish(loop, false, run_start_ms, start_prompt_toks, start_completion_toks, start_tool_calls)
 			return last_text, false
 		}
 
@@ -132,9 +172,20 @@ agent_loop_run :: proc(loop: ^Agent_Loop, user_prompt: string) -> (string, bool)
 		options.tool_choice = Tool_Choice.auto
 
 		resp, perr := provider_chat(loop.provider, loop.messages[:], loop.tools, &options)
+		// Recovery: retry transient provider failures with small backoff.
+		for attempt in 0..<2 {
+			if provider_error_is_ok(perr) || !is_transient_provider_error(perr.message) {
+				break
+			}
+			agent_emit(loop, Agent_Event{kind = .info, text = fmt.aprintf("Provider error (attempt %d), retrying: %s", attempt + 1, perr.message)})
+			time.sleep(time.Duration(400_000_000 * (attempt + 1)))
+			resp, perr = provider_chat(loop.provider, loop.messages[:], loop.tools, &options)
+		}
 		if !provider_error_is_ok(perr) {
 			msg := fmt.aprintf("Provider error: %s", perr.message)
 			agent_emit(loop, Agent_Event{kind = .error, text = msg})
+			restore_model(loop, escalated, orig_model)
+			record_finish(loop, false, run_start_ms, start_prompt_toks, start_completion_toks, start_tool_calls)
 			return msg, false
 		}
 		loop.total_model_calls += 1
@@ -164,6 +215,8 @@ agent_loop_run :: proc(loop: ^Agent_Loop, user_prompt: string) -> (string, bool)
 			}
 			append(&loop.messages, assistant)
 			agent_emit(loop, Agent_Event{kind = .turn_end, text = resp.content})
+			restore_model(loop, escalated, orig_model)
+			record_finish(loop, true, run_start_ms, start_prompt_toks, start_completion_toks, start_tool_calls)
 			return resp.content, true
 		}
 
@@ -180,6 +233,16 @@ agent_loop_run :: proc(loop: ^Agent_Loop, user_prompt: string) -> (string, bool)
 			case string:
 				if parsed, ok := json_parse(a); ok {
 					args_val = parsed
+				} else if repaired, rok := repair_truncated_json(a); rok {
+					// Repair analog: balance truncated tool-call JSON.
+					if parsed2, ok2 := json_parse(repaired); ok2 {
+						args_val = parsed2
+						agent_emit(loop, Agent_Event{kind = .info, text = "Repaired malformed tool arguments (truncated JSON)."})
+					} else if len(strings.trim_space(a)) == 0 {
+						args_val = json.Value(json.Object{})
+					} else {
+						args_val = a
+					}
 				} else if len(strings.trim_space(a)) == 0 {
 					args_val = json.Value(json.Object{})
 				} else {
@@ -209,6 +272,8 @@ agent_loop_run :: proc(loop: ^Agent_Loop, user_prompt: string) -> (string, bool)
 		append(&loop.messages, assistant)
 
 		// Execute each tool call in order.
+		batch_edited := false
+		batch_sig := strings.builder_make()
 		for tc, i in p_calls {
 			call_id := call_ids[i]
 			tool_name := tc.function.name
@@ -236,8 +301,17 @@ agent_loop_run :: proc(loop: ^Agent_Loop, user_prompt: string) -> (string, bool)
 				loop.permission_engine.policy.allow_outside_workspace = true
 			}
 
+			fmt.sbprintf(&batch_sig, "%s(%s);", tool_name, summarize_args(args_map))
 			result := dispatch_tool_call(loop.permission_engine, loop.tool_ctx, call_id, tool_name, args_map, loop.tools)
 			loop.total_tool_calls += 1
+			if result.is_error {
+				error_streak += 1
+			} else {
+				error_streak = 0
+			}
+			if !result.is_error && (tool_name == "write_file" || tool_name == "edit_file" || tool_name == "multi_edit_file" || tool_name == "apply_patch") {
+				batch_edited = true
+			}
 			agent_emit(loop, Agent_Event{
 				kind         = .tool_result,
 				tool_name    = tool_name,
@@ -255,10 +329,108 @@ agent_loop_run :: proc(loop: ^Agent_Loop, user_prompt: string) -> (string, bool)
 			})
 		}
 
+		// ---- batch-end guards: stagnation, escalation, auto-verify ----
+		sig := strings.to_string(batch_sig)
+		if len(sig) > 0 && sig == last_sig {
+			repeat_count += 1
+		} else {
+			repeat_count = 0
+			last_sig = sig
+		}
+		journal_append(loop.tool_ctx.workspace, "tool_batch", sig)
+		if repeat_count >= 2 && !nudged {
+			nudged = true
+			agent_emit(loop, Agent_Event{kind = .info, text = "Stagnation guard: repeated identical tool calls detected — nudging the model to change approach."})
+			append(&loop.messages, Chat_Message{role = .system, content = "You have repeated the same tool call several times with no progress. Stop retrying it unchanged: inspect the error/output, try a different approach, or ask for clarification in your reply."})
+			journal_append(loop.tool_ctx.workspace, "stagnation_nudge", sig)
+		}
+		if !escalated && len(loop.tool_ctx.architect_model) > 0 && (repeat_count >= 2 || error_streak >= 3) {
+			escalated = true
+			provider_set_model(loop.provider, loop.tool_ctx.architect_model)
+			agent_emit(loop, Agent_Event{kind = .info, text = fmt.aprintf("Escalating to architect model: %s (was %s)", loop.tool_ctx.architect_model, orig_model)})
+			journal_append(loop.tool_ctx.workspace, "architect_escalation", loop.tool_ctx.architect_model)
+		}
+		if loop.tool_ctx.auto_verify && batch_edited && verify_runs < 8 {
+			verify_runs += 1
+			vt := loop.tool_ctx.command_timeout_ms
+			vres := run_verify(loop.tool_ctx.workspace, "", vt > 0 ? vt : 180_000)
+			if vres.ran {
+				summary := verify_summary_for_prompt(vres)
+				agent_emit(loop, Agent_Event{kind = .info, text = summary})
+				append(&loop.messages, Chat_Message{role = .system, content = summary})
+				journal_append(loop.tool_ctx.workspace, vres.passed ? "verify_pass" : "verify_fail", vres.command)
+			}
+		}
+
 		if step == max_steps - 1 {
 			agent_emit(loop, Agent_Event{kind = .info, text = fmt.aprintf("Reached maximum of %d steps for this turn.", max_steps)})
 		}
 	}
 	agent_emit(loop, Agent_Event{kind = .turn_end, text = last_text})
+	restore_model(loop, escalated, orig_model)
+	record_finish(loop, true, run_start_ms, start_prompt_toks, start_completion_toks, start_tool_calls)
 	return last_text, true
+}
+
+// Transient provider failure markers eligible for the loop's retry ladder.
+is_transient_provider_error :: proc(msg: string) -> bool {
+	m := strings.to_lower(msg, context.temp_allocator)
+	keywords := []string{"429", "502", "503", "504", "timeout", "timed out", "connection", "temporarily", "rate limit", "overloaded", "eof", "reset by peer"}
+	for kw in keywords {
+		if strings.contains(m, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// Repairs truncated JSON tool arguments by closing an unterminated string
+// and any unbalanced brackets/braces. Returns ok=false when the input does
+// not look like a JSON object at all.
+repair_truncated_json :: proc(s: string) -> (string, bool) {
+	t := strings.trim_space(s)
+	if len(t) == 0 || t[0] != '{' {
+		return "", false
+	}
+	depth_curly := 0
+	depth_square := 0
+	in_str := false
+	escaped := false
+	for i in 0..<len(t) {
+		c := t[i]
+		if in_str {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				in_str = false
+			}
+			continue
+		}
+		switch c {
+		case '"': in_str = true
+		case '{': depth_curly += 1
+		case '}': depth_curly -= 1
+		case '[': depth_square += 1
+		case ']': depth_square -= 1
+		}
+		if depth_curly < 0 || depth_square < 0 {
+			return "", false
+		}
+	}
+	b := strings.builder_make()
+	strings.write_string(&b, t)
+	if in_str {
+		strings.write_string(&b, "\"")
+	}
+	for depth_square > 0 {
+		strings.write_string(&b, "]")
+		depth_square -= 1
+	}
+	for depth_curly > 0 {
+		strings.write_string(&b, "}")
+		depth_curly -= 1
+	}
+	return strings.to_string(b), true
 }

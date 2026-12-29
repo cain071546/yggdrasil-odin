@@ -41,6 +41,10 @@ Cli_Options :: struct {
 	file:             string,
 	dir:              string,
 	architect:        string,
+	small_model:      string,
+	autotune:         string,
+	autotune_bench:   bool,
+	no_auto_verify:   bool,
 	allow_test_edits: bool,
 	mode:             string,
 	host:             string,
@@ -114,6 +118,10 @@ print_usage :: proc() {
 	fmt.println("  -f, --file <FILE>          Load prompt from a text/markdown file")
 	fmt.println("  -d, --dir <DIR>            Workspace directory")
 	fmt.println("      --architect <MODEL>    Secondary deep reasoning / architect model for complex bug escalation")
+	fmt.println("      --small-model <MODEL>  Cheap model for subagent exploration routing")
+	fmt.println("      --autotune <PATH>      Rank llama.cpp configs for a GGUF model (fit-based) and exit")
+	fmt.println("      --autotune-bench       With --autotune: actually benchmark top configs and persist the winner")
+	fmt.println("      --no-auto-verify       Disable automatic test/build verification after edits")
 	fmt.println("      --allow-test-edits     Allow modifying or deleting test assertions")
 	fmt.println("      --mode <MODE>          Initial execution mode: worker | architect [default: worker]")
 	fmt.println("      --host <URL>           Ollama API host URL [default: http://127.0.0.1:11434]")
@@ -268,6 +276,18 @@ parse_cli :: proc(args: []string) -> Cli_Parse_Result {
 			v, err := take_value(args, &i, inline_value, has_inline, name)
 			if len(err) > 0 { res.error = err; return res }
 			res.opts.architect = v
+		case "--small-model":
+			v, err := take_value(args, &i, inline_value, has_inline, name)
+			if len(err) > 0 { res.error = err; return res }
+			res.opts.small_model = v
+		case "--autotune":
+			v, err := take_value(args, &i, inline_value, has_inline, name)
+			if len(err) > 0 { res.error = err; return res }
+			res.opts.autotune = v
+		case "--autotune-bench":
+			res.opts.autotune_bench = true
+		case "--no-auto-verify":
+			res.opts.no_auto_verify = true
 		case "--mode":
 			v, err := take_value(args, &i, inline_value, has_inline, name)
 			if len(err) > 0 { res.error = err; return res }
@@ -425,6 +445,39 @@ run_benchmark_mode :: proc(opts: Cli_Options) {
 	fmt.printfln("Generation:  %.1f tok/s (%d tokens in %.0f ms)", res.gen_tps, res.predicted_tokens, res.predicted_ms)
 }
 
+run_autotune_mode :: proc(opts: Cli_Options) {
+	hw := yggdrasil.detect_hardware()
+	engine := yggdrasil.select_inference_engine()
+	fmt.printfln("Model: %s", opts.autotune)
+	fmt.printfln("Engine: %s — %s", engine.name, engine.detail)
+	if prev := yggdrasil.autotune_load_best(opts.autotune, hw); len(prev) > 0 {
+		fmt.printfln("Previously tuned best: %s", prev)
+	}
+	if !opts.autotune_bench {
+		fmt.println("Ranked configs (fit estimates; add --autotune-bench to measure):")
+		for c, i in yggdrasil.autotune_candidates(opts.autotune, hw) {
+			fmt.printfln("  %d. %s", i + 1, yggdrasil.autotune_describe(c))
+		}
+		return
+	}
+	fmt.println("Benchmarking top configs (each spawns/stops its own llama-server on :18099)...")
+	results := yggdrasil.autotune_bench(opts.autotune, opts.llama_server, hw, 3)
+	for r in results {
+		if len(r.error) > 0 {
+			fmt.printfln("  FAIL %s — %s", yggdrasil.autotune_describe(r.config), r.error)
+		} else {
+			fmt.printfln("  %s | gen %.1f tok/s · prefill %.1f tok/s · load %.1fs", yggdrasil.autotune_describe(r.config), r.gen_tps, r.prefill_tps, f64(r.load_ms) / 1000.0)
+		}
+	}
+	if len(results) > 0 && len(results[0].error) == 0 {
+		if werr := yggdrasil.autotune_save_best(opts.autotune, hw, results[0]); len(werr) > 0 {
+			fmt.eprintfln("Warning: %s", werr)
+		} else {
+			fmt.printfln("Best saved: %s", yggdrasil.autotune_describe(results[0].config))
+		}
+	}
+}
+
 parse_plain_int :: proc(s: string) -> int {
 	v := 0
 	for i := 0; i < len(s); i += 1 {
@@ -574,8 +627,17 @@ app_delegate_cb :: proc(raw: rawptr, role, prompt: string, max_steps: int) -> (s
 	strings.write_string(&sys_b, "\nWorkspace root: ")
 	strings.write_string(&sys_b, app.workspace)
 
+	child_ctx.auto_verify = false
+	// Small-model routing: cheap subagents run on the small model when set;
+	// architect subagents prefer the architect model.
+	child_provider := app.provider
+	if role == "explorer" && len(child_ctx.small_model) > 0 {
+		yggdrasil.provider_set_model(&child_provider, child_ctx.small_model)
+	} else if role == "architect" && len(child_ctx.architect_model) > 0 {
+		yggdrasil.provider_set_model(&child_provider, child_ctx.architect_model)
+	}
 	child_loop: yggdrasil.Agent_Loop
-	yggdrasil.agent_loop_init(&child_loop, &app.provider, &child_ctx, eng, strings.to_string(sys_b))
+	yggdrasil.agent_loop_init(&child_loop, &child_provider, &child_ctx, eng, strings.to_string(sys_b))
 	if max_steps > 0 {
 		child_loop.max_steps = max_steps
 	}
@@ -769,6 +831,10 @@ main :: proc() {
 	}
 	if len(opts.benchmark) > 0 {
 		run_benchmark_mode(opts)
+		return
+	}
+	if len(opts.autotune) > 0 {
+		run_autotune_mode(opts)
 		return
 	}
 
@@ -990,6 +1056,9 @@ main :: proc() {
 	if len(opts.architect) > 0 {
 		ctx.architect_model = opts.architect
 	}
+	if len(opts.small_model) > 0 {
+		ctx.small_model = opts.small_model
+	}
 	app.ctx = ctx
 	app.model = model
 
@@ -1051,6 +1120,9 @@ main :: proc() {
 		question_ctx            = app,
 		mcp                     = app.mcp,
 		command_timeout_ms      = 120_000,
+		architect_model         = opts.architect,
+		small_model             = opts.small_model,
+		auto_verify             = !opts.no_auto_verify,
 	}
 	yggdrasil.checkpoint_manager_init(&app.checkpoints, 32)
 
