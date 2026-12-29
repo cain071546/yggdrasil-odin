@@ -1,6 +1,13 @@
 # Yggdrasil (Odin port)
 
-An Odin rewrite of the upstream Rust project (v0.6.0) crates.
+Odin coding agent inspired by [Locode](https://github.com/octavia-23/locode)
+(Rust core + Tauri/React desktop, v0.6.0) — reimplemented as a single Odin
+core library with a CLI and a native raylib desktop UI. This is **not** a 1:1
+port: Locode's journal/autotune/desktop-store subsystems, custom inference
+engines and React frontend were dropped or replaced (see
+[Simplifications](#simplifications-vs-the-rust-original) below), and
+llama-swap multi-model management plus open HuggingFace model search were
+added instead.
 
 ## Layout
 
@@ -115,7 +122,8 @@ LSP tools, and image generation.
 
 ### Local GGUF models (bundled llama.cpp + llama-swap)
 
-The `llama/` folder ships a Vulkan `llama-server` and the `llama-swap` proxy;
+The `llama/` folder (downloaded locally, not in this repo) holds a Vulkan
+`llama-server` and the `llama-swap` proxy;
 both CLI and UI manage them (localhost only, WebUI off, killed on exit via a
 Windows Job Object; logs in `~/.yggdrasil/logs/`):
 
@@ -159,7 +167,15 @@ the system `curl.exe`.
 - Simplified agent loop (no stagnation detection, repair coordinator,
   assertion guard, or durable journal; `--resume` is accepted with a notice).
 - `/undo` uses in-memory file snapshots instead of git checkpoints.
-- No hardware/GPU detection, autotune, or desktop store; MCP client and
-  llama-server/llama-swap lifecycle are managed, but model downloads,
-  hardware-aware fit/quant selection, and inference-engine settings are not.
-  MCP remote transport is stateless-friendly (no session-cookie handling).
+- No autotune, custom inference-engine settings (CUDA/Strata), live hardware
+  monitor, or desktop store; MCP client and llama-server/llama-swap lifecycle
+  are managed, and model downloads with hardware-aware fit/quant selection
+  are included (open HuggingFace search instead of a curated catalog).
+  MCP remote transport handles streamable-HTTP sessions (`Mcp-Session-Id`).
+
+## Attribution & license
+
+Inspired by and partially ported from [Locode](https://github.com/octavia-23/locode)
+by Akshat Yadav, used under the MIT License — see `LICENSE`. The bundled
+`llama/` runtime binaries (llama.cpp, llama-swap) are upstream releases and
+are not distributed in this repo.
